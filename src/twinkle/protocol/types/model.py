@@ -47,6 +47,14 @@ class TrainingRequest(StrictRequest):
     adapter_name: str
 
 
+class GenerateRequest(TrainingRequest):
+    """Generate on the model instance that owns this training handle."""
+
+    inputs: WireInputBatch
+    sampling_params: dict[str, JsonValue] | None = None
+    use_base_model: bool = False
+
+
 _Temperature = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 
 

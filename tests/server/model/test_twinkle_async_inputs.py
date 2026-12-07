@@ -84,6 +84,31 @@ class _SchedulingManagement:
 
 
 @pytest.mark.asyncio
+async def test_generate_routes_one_prompt_to_handle_owner():
+    from twinkle.data_format import SampledSequence, SampleResponse
+    from twinkle_server.model.pool.router import NATIVE_REQUESTS
+
+    management = _SchedulingManagement()
+    management.backend = 'transformers'
+
+    def generate(**kwargs):
+        assert kwargs == dict(inputs=[{'input_ids': [1]}], adapter_name='training-a',
+                              sampling_params={'max_tokens': 1}, use_base_model=True)
+        return [SampleResponse(sequences=[SampledSequence('length', [2], decoded='two')])]
+
+    management.generate = generate
+    app = FastAPI()
+    _register_model_twinkle_routes(app, lambda: management)
+    route = next(route for route in app.routes if getattr(route, 'path', None) == '/twinkle/generate')
+    request = Request({'type': 'http', 'headers': []})
+    request.state.session_id = 'session'
+    body = NATIVE_REQUESTS['generate'](training_id='training-a', adapter_name='other-label',
+                                       inputs={'input_ids': [1]}, sampling_params={'max_tokens': 1}, use_base_model=True)
+    reply = await route.endpoint(request, body, management)
+    assert types.SampleResponseModelList(**reply.result).samples[0].sequences[0].decoded == 'two'
+
+
+@pytest.mark.asyncio
 async def test_forward_only_does_not_shard_output_field_names():
     from twinkle.infra.dispatch import _dispatch_args
     from twinkle.utils.device_mesh import DeviceMesh

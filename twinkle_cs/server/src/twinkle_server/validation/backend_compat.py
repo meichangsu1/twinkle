@@ -36,24 +36,20 @@ from twinkle.utils.logger import get_logger
 class BackendCapability(StrEnum):
     """An endpoint that not every backend implements.
 
-    Only the gradient-path splits belong here. Megatron fuses forward and backward, so
-    ``forward`` and ``backward`` raise ``NotImplementedError('Megatron only supports
-    forward_backward and forward_only')``; naming them makes that a 501 with the
-    alternative endpoints in the message instead of a 500 carrying a backend traceback.
-    ``calculate_loss`` is deliberately NOT listed: both backends implement it (Megatron
-    reports the loss its fused forward already recorded), so the wire must accept what
-    the local method face accepts.
+    Megatron fuses forward and backward. Live training-side generation uses
+    the Transformers worker's generation implementation.
     """
 
     Forward = 'forward'
     Backward = 'backward'
     CalculateLoss = 'calculate_loss'
+    Generate = 'generate'
 
 
-# Capabilities a backend does NOT provide. Absent backends support everything; ``mock``
-# is deliberately absent because it is a test double that accepts every call.
+# Capabilities a backend does not provide.
 _UNSUPPORTED: dict[str, frozenset[str]] = {
-    'megatron': frozenset({BackendCapability.Forward, BackendCapability.Backward}),
+    'megatron': frozenset({BackendCapability.Forward, BackendCapability.Backward, BackendCapability.Generate}),
+    'mock': frozenset({BackendCapability.Generate}),
 }
 
 _ALTERNATIVES = 'use `forward_backward` (training) or `forward_only` (inference) instead'
@@ -85,6 +81,8 @@ def assert_endpoint_available(service: Any, capability: str | None) -> None:
         return
     backend = resolve_backend(service)
     if backend is not None and capability in _UNSUPPORTED.get(backend, frozenset()):
+        if capability == BackendCapability.Generate:
+            raise EndpointUnavailableError('Training-side generate requires a Transformers backend.')
         raise EndpointUnavailableError(f'`{capability}` is not available on the {backend} backend; {_ALTERNATIVES}.')
 
 

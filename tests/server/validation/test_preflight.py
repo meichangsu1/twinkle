@@ -68,6 +68,13 @@ async def _call(self, body, adapter_name, token):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize('backend', ['megatron', 'mock'])
+def test_generate_requires_transformers(backend):
+    body = model_types.GenerateRequest(adapter_name='a', training_id='training-a', inputs={'input_ids': [1]})
+    with pytest.raises(EndpointUnavailableError, match='generate requires a Transformers backend'):
+        assert_request_supported(_Deployment(backend), body, capability=BackendCapability.Generate)
+
+
 def test_backend_is_read_from_the_deployment_not_guessed():
     assert resolve_backend(_Deployment('megatron')) == 'megatron'
     # A sampler deployment has no backend concept at all, and must not be invented.

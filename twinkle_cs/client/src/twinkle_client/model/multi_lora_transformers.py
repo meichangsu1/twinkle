@@ -10,10 +10,13 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from peft import LoraConfig
+    from twinkle.data_format import SamplingParams
 
+from twinkle.protocol.json_utils import wire_trajectory
 from twinkle.protocol.types import model as model_types
 from twinkle.protocol.types.component import DataRef
 from twinkle.protocol.types.lifecycle import UploadProgress
+from twinkle.protocol.types.sampler import SampleResponseModel, SampleResponseModelList
 from twinkle.utils.logger import get_logger
 from twinkle_client._request_builder import build_request, to_wire_value
 from twinkle_client.exceptions import TwinkleHTTPError
@@ -294,6 +297,18 @@ class MultiLoraTransformersModel:
         """Execute forward pass without gradient computation on inline inputs."""
         return self._submit(
             'forward_only', model_types.ForwardOnlyRequest, model_types.ForwardResponse, inputs=inputs, **kwargs)
+
+    def generate(self, inputs: Any, sampling_params: SamplingParams | dict | None = None, *,
+                 use_base_model: bool = False, **kwargs) -> list[SampleResponseModel]:
+        """Generate on this training handle's live weights using its configured template.
+
+        Set use_base_model=True to disable the handle's LoRA for this request.
+        Each prompt returns one response with decoded completions in sequences.
+        """
+        reply = self._submit('generate', model_types.GenerateRequest, SampleResponseModelList,
+                             inputs=wire_trajectory(inputs), sampling_params=sampling_params,
+                             use_base_model=use_base_model, **kwargs)
+        return reply.samples
 
     def forward_backward(self, inputs: Any, **kwargs) -> model_types.ForwardBackwardResponse:
         """Execute combined forward and backward pass on inline inputs."""

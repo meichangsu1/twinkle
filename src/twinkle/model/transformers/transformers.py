@@ -1622,6 +1622,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         use_base_model: bool = False,
         adapter_paths: Optional[List[Optional[str]]] = None,
         strict: bool = True,
+        synced_gpus: Optional[bool] = None,
     ) -> List[SampleResponse]:
         """Generate completions on the weights this model already holds, inside its own workers.
 
@@ -1660,6 +1661,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             strict: When False, an input that fails to encode or generate yields an empty ``SampleResponse``
                 with ``stop_reason='error'`` instead of aborting the batch, preserving positions so one bad
                 row cannot discard a long rollout.
+            synced_gpus: Whether HF should keep decoding until every distributed peer is finished.
 
         Returns:
             One ``SampleResponse`` per input, in input order, each holding ``num_samples`` sequences.
@@ -1700,13 +1702,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             params.max_tokens = 1
 
         self._lazy_wrap_model()
-        self.model.eval()
         unwrapped_model = self.strategy.unwrap_model(self.model)
         # FSDP2 fully_shard is in place, so self.model still exposes .generate and its all-gather hooks
         # must run -- generate on the wrapped model. A DDP/DeepSpeed wrapper has no .generate, so fall
         # back to the unwrapped module (the wrapper only exists for gradient sync, irrelevant here).
         generation_target = self.model if hasattr(self.model, 'generate') else unwrapped_model
-        engine = TransformersEngine(self.tokenizer_id, model=generation_target, tokenizer=template.tokenizer)
 
         encoded, failures = generation.encode_all(
             template, inputs_list, logprobs_only=logprobs_only, strict=strict)
@@ -1727,20 +1727,32 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 include_prompt_logprobs=params.prompt_logprobs is not None,
                 topk_prompt_logprobs=params.prompt_logprobs or 0,
                 extra_model_inputs=extra or None,
+                **({'synced_gpus': synced_gpus} if synced_gpus is not None else {}),
             )
 
-        lora_ctx = (unwrapped_model.disable_adapter()
-                    if use_base_model and isinstance(unwrapped_model, PeftModel) else contextlib.nullcontext())
-        with lora_ctx, self._generate_precision_context(generation_target):
-            for chunk in generation.chunks(pending, _GENERATION_MAX_BATCH_SIZE):
-                for index, response in zip(
-                        chunk, generation.run_chunk(chunk, encoded, call_batch, template=template, strict=strict)):
-                    results[index] = response
+        was_training = self.model.training
+        try:
+            # The engine calls eval() on the live module at construction.
+            with self._generation_adapter_context(adapter_name, use_base_model), self._generate_precision_context(
+                    generation_target):
+                engine = TransformersEngine(self.tokenizer_id, model=generation_target, tokenizer=template.tokenizer)
+                for chunk in generation.chunks(pending, _GENERATION_MAX_BATCH_SIZE):
+                    for index, response in zip(
+                            chunk, generation.run_chunk(chunk, encoded, call_batch, template=template, strict=strict)):
+                        results[index] = response
+        finally:
+            self.model.train(was_training)
 
         generation.attach_features(template, results, encoded, logprobs_only=logprobs_only)
         return [
             r if r is not None else generation.error_response(encoded.get(i, {})) for i, r in enumerate(results)
         ]
+
+    def _generation_adapter_context(self, adapter_name, use_base_model):
+        model = self.strategy.unwrap_model(self.model)
+        if use_base_model and isinstance(model, PeftModel):
+            return model.disable_adapter()
+        return contextlib.nullcontext()
 
     @contextlib.contextmanager
     def _generate_precision_context(self, model):

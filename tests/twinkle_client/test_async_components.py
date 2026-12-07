@@ -116,6 +116,26 @@ def test_model_inline_forward_methods_keep_the_original_endpoints(monkeypatch) -
     assert calls[-1][1]['micro_batch_size'] == 1
 
 
+def test_generate_uses_bound_training_handle_and_returns_decoded_sequences(monkeypatch):
+    from twinkle.data_format import SamplingParams
+    from twinkle_client.model.multi_lora_transformers import MultiLoraTransformersModel
+
+    calls = []
+    _patch_transport(monkeypatch, calls, lambda url: _completed({
+        'samples': [{'sequences': [{'tokens': [4], 'decoded': 'twinkle', 'stop_reason': 'stop'}]}]
+    }))
+    model = MultiLoraTransformersModel('dsv4')
+    model.add_adapter_to_model('tenant_a', None)
+    inputs = {'messages': [{'role': 'user', 'content': 'Who are you?'}]}
+    reply, = model.generate(inputs, SamplingParams(max_tokens=8, temperature=0), use_base_model=True)
+    url, body = calls[-1]
+    assert url.endswith('/model/dsv4/twinkle/generate')
+    assert (body['training_id'], body['adapter_name']) == ('training-test', 'tenant_a')
+    assert body['inputs'] == [inputs]
+    assert body['sampling_params']['max_tokens'] == 8 and body['use_base_model']
+    assert reply.sequences[0].decoded == 'twinkle'
+
+
 def test_st_model_factory_keeps_owner_transport_and_lazy_creation(monkeypatch) -> None:
     from twinkle_client.http import ClientContext, ClientTransport
     from twinkle_client.http.context import clear_default_transport, set_default_transport

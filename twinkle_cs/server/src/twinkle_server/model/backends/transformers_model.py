@@ -12,6 +12,7 @@ wrappers:
 Both handle tinker (Datum-based I/O) via /tinker/* endpoints and twinkle-native
 (InputFeature/Trajectory-based I/O) via /twinkle/* endpoints.
 """
+import torch.distributed as dist
 from tinker import types
 
 from twinkle import DeviceMesh, remote_class, remote_function
@@ -32,6 +33,13 @@ class _TransformersTinkerCompatMixin(TwinkleCompatModelBase):
     next class in the MRO. For full-parameter training the ``adapter_name`` is
     the empty-string default optimizer group.
     """
+
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
+    def generate(self, inputs, sampling_params=None, **kwargs):
+        # Even a single validation prompt must run on every FSDP/EP rank.
+        # Replication gives every peer the same chunks; synced decoding handles early EOS.
+        return super().generate(inputs, sampling_params=sampling_params,
+                                synced_gpus=dist.is_initialized() and dist.get_world_size() > 1, **kwargs)
 
     # ------------------------------------------------------------------
     # Tinker-compat methods (Datum-based I/O)

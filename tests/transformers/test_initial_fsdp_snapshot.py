@@ -289,12 +289,43 @@ def _train_and_save_dsv4_tenants(host, directory):
     for key in checkpoints['a']:
         if '.experts.' in key and '.lora_B.' in key:
             assert not torch.equal(checkpoints['a'][key], checkpoints['b'][key])
+    _check_dsv4_generation(host)
     for source, destination in [('a', 'b'), ('b', 'a')]:
         host.load(source, output_dir=str(directory / 'adapters'), adapter_name=destination)
         actual = host.get_state_dict(adapter_name=destination)
         assert actual.keys() == checkpoints[source].keys()
         for key, expected in checkpoints[source].items():
             torch.testing.assert_close(actual[key], expected, rtol=0, atol=0)
+
+
+def _check_dsv4_generation(host):
+    ids = [0, 1, 2, 3]
+    for tenant in ('a', 'b'):
+        host.set_template('DeepseekV4Template', adapter_name=tenant)
+    expected = {}
+    for tenant, base in [('a', False), ('b', False), ('b', True)]:
+        with torch.no_grad(), host._adapter_context(tenant, disable_lora=base):
+            logits = host.model(input_ids=torch.tensor([ids]), use_cache=False).logits
+            expected[tenant, base] = logits[0, -1].float().log_softmax(-1)
+    assert not torch.equal(expected['a', False], expected['b', False])
+    host.model.train()
+    for tenant, base in [('b', False), ('b', True), ('a', False), ('b', False)]:
+        response, = host.generate([{'input_ids': ids}], adapter_name=tenant, use_base_model=base, synced_gpus=True,
+                                  sampling_params={'temperature': 0, 'max_tokens': 2, 'logprobs': 0})
+        sequence, = response.sequences
+        token, score = sequence.logprobs[0][0]
+        reference = expected[tenant, base]
+        assert token == reference.argmax().item()
+        assert score == pytest.approx(reference[token].item(), abs=1e-6)
+        assert host.model.training
+    chat = {'messages': [{'role': 'user', 'content': 'Who are you?'}]}
+    answer, = host.generate([chat], adapter_name='a', synced_gpus=True, sampling_params={'temperature': 0, 'max_tokens': 2})
+    assert answer.sequences[0].tokens and isinstance(answer.sequences[0].decoded, str)
+    # The next training forward/backward must still find ordinary trainable FSDP parameters.
+    host.forward_backward(inputs=[{'input_ids': ids, 'labels': [1, 2, 3, 4]}], adapter_name='b')
+    expert_params = host.multi_adapter.target_parameter_manager.parameters_for_tenant('b')
+    assert all(param.grad is not None for param in expert_params)
+    host.zero_grad(adapter_name='b')
 
 
 @pytest.mark.parametrize('world_size,node_count', [(2, 1), (4, 1), (4, 2)],

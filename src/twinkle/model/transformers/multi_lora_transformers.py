@@ -278,6 +278,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora) as slot_name:
             yield slot_name
 
+    def _generation_adapter_context(self, adapter_name, use_base_model):
+        return self._adapter_context(adapter_name, disable_lora=use_base_model)
+
     @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward(self, *, inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]], **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))

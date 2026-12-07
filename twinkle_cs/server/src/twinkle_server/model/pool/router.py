@@ -30,6 +30,7 @@ from .hub_upload import submit_upload
 NATIVE_REQUESTS = {
     "forward": native.ForwardRequest,
     "forward_only": native.ForwardOnlyRequest,
+    "generate": native.GenerateRequest,
     "forward_backward": native.ForwardBackwardTaskRequest,
     "calculate_loss": native.AdapterRequest,
     "backward": native.AdapterRequest,
@@ -191,7 +192,7 @@ class TrainingRouter(TaskQueueMixin, LazyCleanupMixin):
         await self._check_session(session)
         if endpoint == "remove_adapter":
             return await self._release(body.training_id, token, session, "twinkle")
-        capability = endpoint if endpoint in ("forward", "backward", "calculate_loss") else None
+        capability = endpoint if endpoint in ("forward", "backward", "calculate_loss", "generate") else None
         assert_request_supported(SimpleNamespace(backend=self.backend), body, capability=capability)
         route = await self.controller.route.remote(body.training_id, token, session)
         if route["base_model"] != self.model.name:

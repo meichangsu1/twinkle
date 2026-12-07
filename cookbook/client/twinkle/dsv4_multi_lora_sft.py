@@ -48,6 +48,13 @@ def main():
         for name, model in tenants.items():
             print(name, model.save(name=f'{name}-final', save_optimizer=False).twinkle_path)
 
+        if prompt := os.getenv('DSV4_EVAL_PROMPT'):
+            inputs = [{'messages': [{'role': 'user', 'content': prompt}]}]
+            params = {'temperature': 0, 'max_tokens': 128}
+            for label, model in [('base', tenants['tenant_a']), *tenants.items()]:
+                response, = model.generate(inputs, sampling_params=params, use_base_model=label == 'base')
+                print(f'{label}: {response.sequences[0].decoded}', flush=True)
+
 
 if __name__ == '__main__':
     main()

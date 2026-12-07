@@ -4,6 +4,7 @@ import socket
 import torch
 import torch.distributed as dist
 from torch import nn
+from peft import PeftModel
 from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
 from torch.distributed.fsdp import FSDPModule, fully_shard
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set
@@ -234,6 +235,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 mp_policy=mp_policy,
                 ignored_params=expert_params,
             )
+            if isinstance(model, PeftModel):
+                # PEFT's generate delegates to the inner HF model, bypassing the
+                # sharded root's forward hooks for embeddings and the output head.
+                from torch.distributed.fsdp import register_fsdp_forward_method
+                register_fsdp_forward_method(model, 'generate')
 
             if use_meta:
                 device_type = self.device_mesh.device_type or 'cuda'

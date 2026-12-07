@@ -192,6 +192,21 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         return await run_submit(
             self, request, body, task_type='forward_only', backend_call=_call, metrics=_tokens_only_metrics)
 
+    @app.post('/twinkle/generate', response_model=types.TaskEnvelope)
+    async def generate(request: Request, body: types.GenerateRequest,
+                       self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
+        from twinkle_server.sampler.twinkle_handlers import _to_sample_response_models
+
+        async def _call(self, body, adapter_name, token):
+            responses = await self.call_backend(
+                self.model.generate, inputs=to_backend_inputs(body.inputs),
+                adapter_name=self.resolve_model_adapter_name(adapter_name),
+                sampling_params=body.sampling_params, use_base_model=body.use_base_model)
+            return types.SampleResponseModelList(samples=_to_sample_response_models(responses)).model_dump()
+
+        return await run_submit(self, request, body, task_type='generate', backend_call=_call,
+                                metrics=_tokens_only_metrics, capability=BackendCapability.Generate)
+
     @app.post('/twinkle/forward_backward', response_model=types.TaskEnvelope)
     async def forward_backward(
         request: Request, body: types.ForwardBackwardTaskRequest,
