@@ -16,10 +16,6 @@ import torch
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, HTTPException, Request
 from functools import partial
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .app import ModelManagement
 
 import twinkle.protocol.types as types
 from twinkle.protocol.serialize import deserialize_object
@@ -30,6 +26,7 @@ from twinkle_server.model.data_plane_inputs import (data_plane_request_shape, me
                                                     resolve_data_plane_model_inputs, select_output_rows)
 from twinkle_server.validation import BackendCapability, assert_sampler_weights_supported
 from twinkle.utils.logger import get_logger
+from .app import ModelManagement
 
 logger = get_logger()
 

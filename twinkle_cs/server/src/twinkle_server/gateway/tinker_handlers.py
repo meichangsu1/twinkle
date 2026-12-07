@@ -9,19 +9,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from tinker import types
-
-if TYPE_CHECKING:
-    from .app import GatewayServer
 
 from twinkle.hub import HubOperation
 from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager
 from twinkle_server.lifecycle.envelope import error_payload_from_failure
 from twinkle_server.lifecycle.sampling_target import resolve_tinker_sampling_target
 from twinkle_server.middleware.auth import get_token_from_request
+from .app import GatewayServer
 from .use_cases import delete_checkpoint, get_weights_info, list_checkpoints, list_training_runs, poll_future
 from .use_cases import get_training_run as get_training_run_use_case
 

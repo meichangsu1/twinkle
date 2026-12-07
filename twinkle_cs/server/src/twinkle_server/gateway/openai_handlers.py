@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import json
 from fastapi import Depends, FastAPI, Request, Response
@@ -33,13 +33,11 @@ from twinkle.protocol.headers import (
 )
 from twinkle_server.lifecycle.envelope import envelope_from_record
 
-if TYPE_CHECKING:
-    from .app import GatewayServer
-
 import httpx
 
 import twinkle.protocol.types as types
 from twinkle_server.utils import get_template_for_model
+from .app import GatewayServer
 from .openai_bridge import (
     InferModelConflictError,
     make_error,

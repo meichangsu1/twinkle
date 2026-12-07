@@ -26,8 +26,6 @@ from twinkle_server.utils import wrap_builder_with_device_group_env
 from twinkle.utils.logger import get_logger
 from twinkle.utils.unsafe import trust_remote_code
 from .runtime import TrainingRuntime
-from .tinker_handlers import _register_model_tinker_routes
-from .twinkle_handlers import _register_model_twinkle_routes
 
 logger = get_logger()
 
@@ -508,6 +506,9 @@ def build_model_app(model_id: str,
     # then bind the Ray Serve deployment. The Model passes its ``shutdown()``
     # teardown via ``on_shutdown``; the training controller owns handle routing.
     def register_routes(app: FastAPI, get_self: Any) -> None:
+        from .tinker_handlers import _register_model_tinker_routes
+        from .twinkle_handlers import _register_model_twinkle_routes
+
         _register_model_tinker_routes(app, get_self)
         _register_model_twinkle_routes(app, get_self)
 

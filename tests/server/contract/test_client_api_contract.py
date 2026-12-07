@@ -17,14 +17,23 @@ Plus the load-bearing structural invariants of the request-lifecycle refactor.
 """
 from __future__ import annotations
 
+import inspect
 import json
 
 import pytest
+from fastapi.routing import APIRoute
 
-from tests.server.contract.client_api_harness import (extract_full_surface, extract_route_inventory,
+from tests.server.contract.client_api_harness import (APP_BUILDERS, extract_full_surface, extract_route_inventory,
                                                       load_route_inventory)
 
 _APPS = {'data_plane', 'gateway', 'model', 'processor', 'sampler'}
+
+
+@pytest.mark.parametrize('component', ['model', 'gateway'])
+def test_training_route_annotations_resolve_at_runtime(component):
+    for route in APP_BUILDERS[component]().routes:
+        if isinstance(route, APIRoute):
+            inspect.signature(route.endpoint, eval_str=True)
 
 
 def test_route_inventory_matches_committed_snapshot():

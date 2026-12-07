@@ -9,10 +9,6 @@ import asyncio
 
 from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .app import GatewayServer
 
 import twinkle.protocol.types as types
 from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager, validate_user_path
@@ -21,6 +17,7 @@ from twinkle_server.lifecycle.envelope import envelope_from_record
 from twinkle_server.lifecycle.poll_config import long_poll_window
 from twinkle_server.middleware.auth import get_token_from_request
 from twinkle.utils.logger import get_logger
+from .app import GatewayServer
 from .use_cases import delete_checkpoint
 from .use_cases import get_training_run as get_training_run_use_case
 from .use_cases import get_weights_info, list_checkpoints, list_training_runs, poll_future

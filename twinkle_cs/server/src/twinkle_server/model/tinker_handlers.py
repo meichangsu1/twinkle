@@ -13,10 +13,6 @@ from collections.abc import Callable
 from fastapi import Depends, FastAPI, Request
 from functools import partial
 from tinker import types
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from .app import ModelManagement
 
 from twinkle_server.checkpoint import create_checkpoint_manager, create_training_run_manager
 from twinkle_server.exceptions import RequestRejectedError
@@ -24,6 +20,7 @@ from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.validation import assert_sampler_weights_supported
 from twinkle_server.validation.tinker_loss import validate_tinker_loss
 from twinkle.utils.logger import get_logger
+from .app import ModelManagement
 
 logger = get_logger()
 

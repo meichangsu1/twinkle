@@ -16,9 +16,6 @@ from twinkle_server.deployment import LazyCleanupMixin, bind_deployment, build_d
 from twinkle_server.lifecycle.proxy import ServiceProxy
 from twinkle_server.state import get_server_state
 from twinkle.utils.logger import get_logger
-from .openai_handlers import _register_api_key_gate, _register_openai_routes
-from .tinker_handlers import _register_gateway_tinker_routes
-from .twinkle_handlers import _register_gateway_twinkle_routes
 
 logger = get_logger()
 
@@ -153,6 +150,10 @@ def build_gateway_app(deploy_options: dict[str, Any],
     # because it has no per-handler request hook, so the lazy-cleanup middleware
     # must cover every route (and stays innermost).
     def register_routes(app: FastAPI, get_self: Any) -> None:
+        from .openai_handlers import _register_api_key_gate, _register_openai_routes
+        from .tinker_handlers import _register_gateway_tinker_routes
+        from .twinkle_handlers import _register_gateway_twinkle_routes
+
         _register_gateway_tinker_routes(app, get_self)
         _register_gateway_twinkle_routes(app, get_self)
         _register_openai_routes(app, get_self)
