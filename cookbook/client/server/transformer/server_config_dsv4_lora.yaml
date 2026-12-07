@@ -10,6 +10,8 @@ telemetry:
   otlp_endpoint: http://localhost:4317
 persistence:
   mode: memory
+resources:
+  allocation_timeout_s: 60
 applications:
 - name: server
   route_prefix: /api/v1

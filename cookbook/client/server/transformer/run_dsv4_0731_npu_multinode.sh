@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Start a two-node Ascend A3 Ray cluster and launch the 32-NPU Twinkle server.
 #
-# On both nodes, export DSV4_MODEL_ID (full local BF16 checkpoint) and
+# On both nodes, export DSV4_MODEL_ID (local four-layer or full BF16 checkpoint) and
 # TWINKLE_DEFAULT_SAVE_DIR (shared writable checkpoint directory).
 # Head node (starts Ray, waits for the worker, then launches Twinkle Server):
 #   HEAD_IP=10.0.0.10 NODE_IP=10.0.0.10 NETWORK_IFACE=eth0 \
@@ -27,7 +27,7 @@ fi
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/../../../.." && pwd)"
 CONFIG_PATH="$SCRIPT_DIR/server_config_dsv4_0731_npu_multinode.yaml"
-: "${DSV4_MODEL_ID:?Set DSV4_MODEL_ID to the full local BF16 checkpoint directory}"
+: "${DSV4_MODEL_ID:?Set DSV4_MODEL_ID to the local BF16 checkpoint directory}"
 : "${TWINKLE_DEFAULT_SAVE_DIR:?Set TWINKLE_DEFAULT_SAVE_DIR to the shared checkpoint directory}"
 
 export DSV4_NNODES="${DSV4_NNODES:-2}" DSV4_NPUS_PER_NODE="${DSV4_NPUS_PER_NODE:-16}"
@@ -83,8 +83,8 @@ root = Path(sys.argv[2])
 config = json.loads((root / "config.json").read_text())
 text_config = config.get("text_config") or config
 layers = text_config["num_hidden_layers"]
-if layers <= 4:
-    raise SystemExit(f"Expected the full BF16 checkpoint, found {layers} layers in {root}")
+if layers <= 0:
+    raise SystemExit(f"Invalid num_hidden_layers={layers} in {root}")
 if not torch.npu.is_available() or torch.npu.device_count() < expected:
     raise SystemExit(f"Expected {expected} visible NPUs, found {torch.npu.device_count()}")
 print(f"Ascend check passed: {torch.npu.device_count()} visible NPUs, {root} has {layers} layers")

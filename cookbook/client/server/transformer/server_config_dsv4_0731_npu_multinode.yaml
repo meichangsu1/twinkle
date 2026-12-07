@@ -1,4 +1,4 @@
-# DeepSeek-V4-Flash full-layer BF16 checkpoint, two LoRA tenants on one distributed instance.
+# DeepSeek-V4-Flash BF16 checkpoint selected by DSV4_MODEL_ID, two LoRA tenants on one distributed instance.
 # run_dsv4_0731_npu_multinode.sh derives the world size from the node count and width.
 proxy_location: EveryNode
 trust_remote_code: true
@@ -12,7 +12,7 @@ persistence:
   mode: memory
 resources:
   allocation_timeout_s: 120
-  startup_timeout_s: 3600
+  startup_timeout_s: ${oc.decode:${oc.env:DSV4_STARTUP_TIMEOUT_S,21600}}
 applications:
 - name: server
   route_prefix: /api/v1

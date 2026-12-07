@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Single-node device allocation; only the resource owner removes placement groups."""
+"""Device allocation; only the resource owner removes placement groups."""
 
 from __future__ import annotations
 import asyncio
@@ -19,9 +19,10 @@ class CapacityUnavailableError(RequestRejectedError):
 class DeviceAllocation:
     name: str
     placement_group_id: str
-    node_id: str
+    node_id: str | None
     devices: tuple[str, ...]
-    node_name: str
+    node_name: str | None
+    bundle_node_ips: tuple[str, ...] = ()
 
 
 def _probe_allocation(resource: str, device_type: str):
@@ -35,7 +36,7 @@ def _probe_allocation(resource: str, device_type: str):
     else:
         env = os.environ.get(Platform.get_platform(device_type).visible_device_env())
         devices = env.split(",") if env else context.get_accelerator_ids().get(resource, [])
-    return context.get_node_id(), [str(device) for device in devices], telemetry_node()
+    return context.get_node_id(), [str(device) for device in devices], telemetry_node(), ray.util.get_node_ip_address()
 
 
 class DevicePool:
@@ -49,53 +50,71 @@ class DevicePool:
         return f"resources-{self.namespace}-{epoch}-{instance_id}"
 
     @staticmethod
-    def _create_group(resource, count, name, node_selector=None):
+    def _create_group(resource, count, name, node_selector=None, num_nodes=1):
         import ray
         from ray.util.placement_group import placement_group
 
         candidates = [node for node in ray.nodes() if node.get("Alive") and node["Resources"].get(resource, 0) >= count]
-        if not candidates:
-            raise CapacityUnavailableError(f"No single-node allocation available for {count} {resource} devices")
+        if len(candidates) < num_nodes:
+            if num_nodes == 1:
+                raise CapacityUnavailableError(f"No single-node allocation available for {count} {resource} devices")
+            raise CapacityUnavailableError(
+                f"Need {num_nodes} Ray node(s) with {count} {resource} each, found {len(candidates)}"
+            )
         # The aggregate free-resource snapshot can lag a confirmed group removal.
         # pg.ready() is the allocation witness and is bounded by allocate().
         cpus = min(_gpu_placement_group_cpus(int(node["Resources"].get("CPU", 0)), count) for node in candidates)
         bundle = {resource: count, "CPU": count if resource == "CPU" else cpus}
         return placement_group(
-            [bundle], strategy="STRICT_PACK", name=name,
-            bundle_label_selector=[node_selector] if node_selector else None,
+            [bundle.copy() for _ in range(num_nodes)], strategy="STRICT_SPREAD" if num_nodes > 1 else "STRICT_PACK",
+            name=name, bundle_label_selector=[node_selector] * num_nodes if node_selector else None,
         )
 
     async def allocate(
         self, num_devices: int, device_type: str, epoch: str, instance_id: str,
-        *, node_selector: dict[str, str] | None = None,
+        *, node_selector: dict[str, str] | None = None, num_nodes: int = 1,
     ) -> DeviceAllocation:
         import ray
         from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
         if type(num_devices) is not int or num_devices <= 0:
             raise ValueError("num_devices must be a positive integer")
+        if type(num_nodes) is not int or num_nodes <= 0 or num_devices % num_nodes:
+            raise ValueError("num_nodes must be positive and evenly divide num_devices")
         resource = "CPU" if device_type == "cpu" else Platform.get_platform(device_type).__name__
-        count = num_devices
+        count = num_devices // num_nodes
         name = self.name(epoch, instance_id)
-        creating = asyncio.create_task(asyncio.to_thread(self._create_group, resource, count, name, node_selector))
+        creating = asyncio.create_task(
+            asyncio.to_thread(self._create_group, resource, count, name, node_selector, num_nodes)
+        )
         self._creating[name] = creating
         try:
             async with asyncio.timeout(self.allocation_timeout):
                 pg = await asyncio.shield(creating)
                 await pg.ready()
-            options = {"num_cpus": 0.01, "scheduling_strategy": PlacementGroupSchedulingStrategy(placement_group=pg)}
+            options = {"num_cpus": 0.01}
             if resource == "GPU":
                 options["num_gpus"] = count
             elif resource != "CPU":
                 options["resources"] = {resource: count}
-            node, devices, node_name = await asyncio.wait_for(
-                ray.remote(_probe_allocation).options(**options).remote(resource, device_type), self.shutdown_timeout
-            )
-            if resource == "CPU":
-                devices = [str(index) for index in range(count)]
-            if len(devices) != count or len(set(devices)) != count:
-                raise RuntimeError("Ray allocation did not return the requested unique device IDs")
-            return DeviceAllocation(name, pg.id.hex(), node, tuple(devices), node_name)
+            probe = ray.remote(_probe_allocation)
+            probes = []
+            for index in range(num_nodes):
+                strategy = PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=index)
+                probes.append(probe.options(**options, scheduling_strategy=strategy).remote(resource, device_type))
+            bundles = await asyncio.wait_for(asyncio.gather(*probes), self.shutdown_timeout)
+            if len({bundle[0] for bundle in bundles}) != num_nodes:
+                raise RuntimeError("Ray allocation did not span the requested number of nodes")
+            devices = []
+            for _, local_ids, _, _ in bundles:
+                if resource == "CPU":
+                    local_ids = [str(index) for index in range(count)]
+                if len(local_ids) != count or len(set(local_ids)) != count:
+                    raise RuntimeError("Ray allocation did not return the requested unique device IDs per node")
+                devices.extend(local_ids)
+            node, _, node_name, _ = bundles[0]
+            return DeviceAllocation(name, pg.id.hex(), node if num_nodes == 1 else None, tuple(devices),
+                                    node_name if num_nodes == 1 else None, tuple(bundle[3] for bundle in bundles))
         except BaseException as exc:
             # Cancellation cannot stop a synchronous GCS create. Keep its task
             # owned until removal has observed the late result; a close timeout
@@ -103,7 +122,7 @@ class DevicePool:
             await self.remove(name)
             if isinstance(exc, TimeoutError):
                 raise CapacityUnavailableError(
-                    "Single-node allocation could not be confirmed; retry a new create later."
+                    f"Allocation of {num_nodes} node(s) with {count} {resource} each timed out."
                 ) from exc
             raise
         finally:
