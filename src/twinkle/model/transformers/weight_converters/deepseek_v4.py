@@ -68,7 +68,7 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
         self.context = SimpleNamespace(config=config, _weight_conversions=mapping)
         self.origins = _checkpoint_origin_names(model_dir, mapping)
 
-    def convert(self, weights):
+    def convert(self, weights, *, expert_shards=None):
         from transformers.core_model_loading import revert_weight_conversion
 
         for name, tensor in weights:
@@ -80,12 +80,13 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
                     raise ValueError(f'Unexpected fused expert shape {tuple(tensor.shape)} for {name}')
                 # FSDP has gathered [E, 2I, H] or [E, H, I]. Yield storage views so
                 # splitting experts needs no second layer-sized allocation on NPU.
-                for expert in range(tensor.shape[0]):
-                    matrix = tensor[expert]
-                    parts = zip(('w1', 'w3'), matrix.chunk(2, dim=0), strict=True) if gate_up else [('w2', matrix)]
-                    for part, value in parts:
-                        suffix = f'experts.{expert}.{part}.weight'
-                        yield self.origins.get(f'{layer}.mlp.{suffix}', f'{layer}.ffn.{suffix}'), value
+                shards = expert_shards(tensor) if expert_shards is not None else ((0, tensor),)
+                for start, shard in shards:
+                    for expert, matrix in enumerate(shard.unbind(0), start=start):
+                        parts = zip(('w1', 'w3'), matrix.chunk(2, dim=0), strict=True) if gate_up else [('w2', matrix)]
+                        for part, value in parts:
+                            suffix = f'experts.{expert}.{part}.weight'
+                            yield self.origins.get(f'{layer}.mlp.{suffix}', f'{layer}.ffn.{suffix}'), value
             elif key in self.origins:
                 yield self.origins[key], tensor
             elif key.endswith('.self_attn.kv_norm.weight'):

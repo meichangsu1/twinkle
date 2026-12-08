@@ -34,7 +34,7 @@ def _shard_fp32_modules(model, *, mesh, reshard_after_forward):
         fully_shard(module, mesh=mesh, reshard_after_forward=reshard_after_forward, mp_policy=_build_mp_policy('no'))
 
 
-def _shard_v4_bf16_children(layer, **shard_kwargs):
+def _shard_v4_bf16_children(layer, *, ignored_params=None, **shard_kwargs):
     """Group the BF16 subtrees of a V4 decoder block. Its enclosing group owns
     the FP32 sinks, position biases, norms and hyper-connections, including
     parameters accessed directly inside forward rather than via a leaf call.
@@ -42,7 +42,7 @@ def _shard_v4_bf16_children(layer, **shard_kwargs):
     bf16 = []
 
     def collect(module):
-        dtypes = {param.dtype for param in module.parameters()}
+        dtypes = {param.dtype for param in module.parameters() if not ignored_params or param not in ignored_params}
         if dtypes == {torch.bfloat16}:
             bf16.append(module)
         elif torch.bfloat16 in dtypes:
@@ -54,7 +54,7 @@ def _shard_v4_bf16_children(layer, **shard_kwargs):
     for child in layer.children():
         collect(child)
     if bf16:
-        fully_shard(bf16, **shard_kwargs)
+        fully_shard(bf16, ignored_params=ignored_params, **shard_kwargs)
 
 
 def _align_v4_meta_dtypes(model):
@@ -175,7 +175,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     _unbind_optimizer_params(optimizer)
 
             use_meta = self.use_rank0_pretrained_broadcast()
-            v4_bf16 = (type(model).__name__ == 'DeepseekV4ForCausalLM' and not ep_enabled
+            v4_bf16 = (type(model).__name__ == 'DeepseekV4ForCausalLM'
                        and self.mixed_precision == 'bf16' and not getattr(model.config, 'quantization_config', None))
 
             original_sd = None
@@ -263,11 +263,14 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
+                        if (fsdp_mesh.device_type in ('cpu', 'npu')
+                                and hasattr(experts_mod, 'set_force_sum_reduction_for_comms')):
+                            experts_mod.set_force_sum_reduction_for_comms(True)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 if v4_bf16:
                     _shard_v4_bf16_children(layer_mod, mesh=fsdp_mesh, reshard_after_forward=reshard_after_forward,
-                                            mp_policy=mp_policy)
+                                            mp_policy=mp_policy, ignored_params=ignored)
                 fully_shard(
                     layer_mod,
                     mesh=fsdp_mesh,
@@ -299,6 +302,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     adapter_full_sd=adapter_full_sd,
                 )
                 self._adapter_full_state_dict = None
+                self._rank0_pre_ep_full_state_dict = None
                 target_device = torch.device(device_type)
                 _broadcast_non_persistent_buffers(model, saved_buffers or {}, device=target_device)
                 if hasattr(model, 'tie_weights'):
@@ -323,6 +327,13 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
+                if v4_bf16 and ep_fsdp_mesh_1d.size() == 1:
+                    # With pure EP there is no expert FSDP reduction to average
+                    # the gradients accumulated from tokens on every data rank.
+                    for experts in experts_map.values():
+                        for param in experts.parameters():
+                            if param.requires_grad:
+                                param.register_hook(lambda grad: grad / world_size)
 
             # Capture FSDP2 dtype bookkeeping while adapters are ENABLED (a disable_adapter() first
             # forward would capture _orig_dtype=None); pre-run _lazy_init on the outermost FSDP module.
@@ -512,23 +523,43 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         dist.all_gather(gathered, tensor, group=ep_group)
         return torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name)).cpu()
 
-    def get_full_state_dict(self, model) -> dict:
+    def iter_ep_expert_shards(self, tensor, dim=0):
+        """Visit contiguous expert ranges in global order without gathering all experts on one device."""
+        ep_group, size = self._ep_gather_context()
+        if size == 1:
+            yield 0, tensor
+            return
+        local = tensor.to(Platform.get_local_device()).contiguous()
+        ep_rank = dist.get_rank(ep_group)
+        for owner in range(size):
+            shard = local if owner == ep_rank else torch.empty_like(local)
+            dist.broadcast(shard, src=dist.get_global_rank(ep_group, owner), group=ep_group)
+            yield owner * local.size(dim), shard
+
+    def get_full_state_dict(self, model, *, rank0_only=False) -> dict:
         """Collect full state dict (with persistent buffers), EP-aware for expert parameters.
 
-        Non-expert tensors reduce to to_local_tensor(tensor).cpu(); EP-sharded expert parameters
-        are additionally all-gathered across the EP group to the full expert dim-0.
+        For rank0_only saves every rank participates, but only the writer keeps a CPU snapshot.
         """
         unwrapped = self.unwrap_model(model)
         state_dict = {}
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
+        retain = not rank0_only or dist.get_rank() == 0
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
-                state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size)
-            else:
+                dim = _ep_expert_state_dict_gather_dim(name)
+                if retain:
+                    shape = list(local_full.shape)
+                    shape[dim] *= ep_world_size
+                    state_dict[name] = torch.empty(shape, dtype=local_full.dtype, device='cpu')
+                for offset, shard in self.iter_ep_expert_shards(local_full, dim):
+                    if retain:
+                        state_dict[name].narrow(dim, offset, shard.size(dim)).copy_(shard)
+            elif retain:
                 state_dict[name] = local_full.cpu()
 
         return state_dict

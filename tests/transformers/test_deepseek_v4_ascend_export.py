@@ -120,17 +120,24 @@ def test_origin_names_and_expert_views(tmp_path, sharded):
             assert tensor.untyped_storage().data_ptr() == gate_up.untyped_storage().data_ptr()
 
 
-def _train_tiny_actor(rank, rendezvous, checkpoint_dir=None):
+def _train_tiny_actor(rank, rendezvous, checkpoint_dir=None, ep_size=1, world_size=2):
     import os
+    from datetime import timedelta
+    from unittest.mock import patch
+
     import torch.distributed as dist
     from accelerate import init_empty_weights
     from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
-    from twinkle import DeviceMesh
+    from twinkle import DeviceMesh, Platform
+    from twinkle.model.transformers.moe import apply_expert_parallel
     from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
+    from twinkle.model.transformers.transformers import TransformersModel
     from twinkle.utils.framework import Torch
+    from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 
-    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=2)
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=world_size,
+                            timeout=timedelta(seconds=60))
     try:
         config = DeepseekV4Config(
             vocab_size=32, hidden_size=32, moe_intermediate_size=16, num_hidden_layers=2,
@@ -144,10 +151,14 @@ def _train_tiny_actor(rank, rendezvous, checkpoint_dir=None):
             model = DeepseekV4ForCausalLM._from_config(config, **init_kwargs)
             sink_dtype = model.model.layers[0].self_attn.sinks.dtype
         else:
-            os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE='2')
+            os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world_size))
             sink_dtype = torch.float32
             if rank == 0:
-                DeepseekV4ForCausalLM._from_config(config, **init_kwargs).save_pretrained(checkpoint_dir)
+                source = DeepseekV4ForCausalLM._from_config(config, **init_kwargs)
+                if ep_size > 1:
+                    table = source.model.layers[0].mlp.gate.tid2eid
+                    table.copy_(torch.arange(table.size(0)).remainder(2).view_as(table))
+                source.save_pretrained(checkpoint_dir)
                 model = DeepseekV4ForCausalLM.from_pretrained(checkpoint_dir, **init_kwargs)
                 assert model.model.layers[0].input_layernorm.weight.dtype == torch.float32
             else:
@@ -156,20 +167,81 @@ def _train_tiny_actor(rank, rendezvous, checkpoint_dir=None):
                 # Reproduce the 5.14 meta constructor layout even on HF versions
                 # that now explicitly construct this norm in FP32.
                 model.model.layers[0].input_layernorm.bfloat16()
-        strategy = NativeFSDPStrategy(device_mesh=DeviceMesh.from_sizes(fsdp_size=2, device_type='cpu'),
-                                      mixed_precision='bf16', enable_ep=False,
+        mesh = DeviceMesh.from_sizes(fsdp_size=world_size, device_type='cpu', ep_size=ep_size)
+        strategy = NativeFSDPStrategy(device_mesh=mesh, mixed_precision='bf16', enable_ep=ep_size > 1,
                                       memory_efficient_init=checkpoint_dir is not None)
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+        if ep_size > 1:
+            expert_key = 'model.layers.0.mlp.experts.down_proj'
+            initial = [model.state_dict()[expert_key].clone() if rank == 0 else None]
+            dist.broadcast_object_list(initial, src=0)
+            strategy.capture_pre_ep_state_if_needed(model, enable_ep=True)
+            specs = apply_expert_parallel(model, mesh, ep_fsdp_device_mesh=strategy.ep_fsdp_device_mesh)
+            assert len(specs) == config.num_hidden_layers
         model, optimizer = strategy.wrap_model(model, optimizer)
         if checkpoint_dir is not None:
             assert model.model.layers[0].input_layernorm.weight.dtype == torch.float32
-        ids = torch.randint(2, 32, (1, 8))
-        model(ids).logits.float().square().mean().backward()
+        ids = torch.full((1, 8), rank % 2 + 2)
+        logits = model(ids).logits.float()
+        logits.square().mean().backward()
+        if ep_size > 1:
+            baseline = DeepseekV4ForCausalLM.from_pretrained(checkpoint_dir, **init_kwargs)
+            baseline_strategy = NativeFSDPStrategy(device_mesh=mesh, mixed_precision='bf16', enable_ep=False)
+            baseline, _ = baseline_strategy.wrap_model(baseline)
+            expected_logits = baseline(ids).logits.float()
+            torch.testing.assert_close(logits, expected_logits, atol=3e-3, rtol=0.03)
+            expected_logits.square().mean().backward()
+            full_grad = Torch.to_local_tensor(baseline.get_parameter(expert_key).grad)
+            expert = model.get_parameter(expert_key)
+            local_grad = Torch.to_local_tensor(expert.grad) if expert.grad is not None else torch.zeros_like(
+                Torch.to_local_tensor(expert))
+            local_slice = slice(specs[0].local_start, specs[0].local_end)
+            expected_grad = full_grad[local_slice].float()
+            torch.testing.assert_close(local_grad.float(), expected_grad,
+                                       atol=max(1e-14, float(full_grad.abs().max()) * 0.02), rtol=0.05)
+            with patch.object(Platform, 'get_local_device', return_value='cpu'):
+                norm = normalize_and_clip_grad_norm(model.parameters(), num_tokens=world_size * ids.numel(),
+                                                    max_grad_norm=1.0, norm_type=2, group=dist.group.WORLD,
+                                                    **strategy.get_ep_clip_kwargs(model))
+            assert 0 < norm < float('inf')
         optimizer.step()
+        if ep_size > 1:
+            with patch.object(Platform, 'get_local_device', return_value='cpu'):
+                saved = strategy.get_full_state_dict(model, rank0_only=True)
+            if rank == 0:
+                assert saved[expert_key].shape == initial[0].shape
+                assert not torch.equal(saved[expert_key], initial[0])
+                trained_path = os.path.join(checkpoint_dir, 'trained')
+                model.save_pretrained(trained_path, state_dict=saved)
+                reloaded = DeepseekV4ForCausalLM.from_pretrained(trained_path, **init_kwargs)
+                torch.testing.assert_close(reloaded.get_parameter(expert_key), saved[expert_key])
+            else:
+                assert not saved
+            gate_key = 'model.layers.0.mlp.experts.gate_up_proj'
+            reference = [saved.get(expert_key), saved.get(gate_key)]
+            dist.broadcast_object_list(reference, src=0)
         strategy.offload_to_cpu(model, optimizer)
         weights = ((name, Torch.to_local_tensor(tensor)) for name, tensor in model.state_dict().items())
         converter = create_weight_converter(config, None, receiver='vllm', device_type='npu')
-        keys = dict(converter.convert(weights))
+        if ep_size > 1:
+            actor = object.__new__(TransformersModel)
+            torch.nn.Module.__init__(actor)
+            actor.model, actor.strategy = model, strategy
+            actor._weight_converters = {'vllm': converter}
+            actor._model_wrapped = True
+            with patch.object(Platform, 'get_local_device', return_value='cpu'), \
+                    patch.object(Torch, 'get_device', return_value='cpu'):
+                entries = list(actor._get_weight_generator(adapter_name='', merge_and_sync=True, weight_format='vllm'))
+            keys = dict(entries)
+            assert len(keys) == len(entries)
+            for expert, expected in enumerate(reference[0]):
+                prefix = f'layers.0.ffn.experts.{expert}.'
+                gate, up = reference[1][expert].chunk(2)
+                torch.testing.assert_close(keys[prefix + 'w1.weight'], gate)
+                torch.testing.assert_close(keys[prefix + 'w2.weight'], expected)
+                torch.testing.assert_close(keys[prefix + 'w3.weight'], up)
+        else:
+            keys = dict(converter.convert(weights))
         assert keys['layers.0.ffn.experts.1.w2.weight'].dtype == torch.bfloat16
         assert keys['layers.0.attn.attn_sink'].dtype == sink_dtype
     finally:
@@ -181,3 +253,10 @@ def test_full_parameter_v4_fsdp_step_and_export(tmp_path, pretrained):
     pytest.importorskip('transformers.models.deepseek_v4')
     checkpoint_dir = str(tmp_path / 'checkpoint') if pretrained else None
     torch.multiprocessing.spawn(_train_tiny_actor, args=((tmp_path / 'pg').as_uri(), checkpoint_dir), nprocs=2)
+
+
+@pytest.mark.parametrize('world_size', [2, 4])
+def test_v4_actor_ep_step_save_and_publish(tmp_path, world_size):
+    pytest.importorskip('transformers.models.deepseek_v4')
+    torch.multiprocessing.spawn(_train_tiny_actor, args=((tmp_path / 'pg').as_uri(), str(tmp_path / 'checkpoint'),
+                                                       2, world_size), nprocs=world_size)

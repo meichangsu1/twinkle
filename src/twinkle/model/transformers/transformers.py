@@ -2687,7 +2687,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         }
         if adapter_name == _default_adapter_name:
             # Full model save
-            processed_state_dict = self.strategy.get_full_state_dict(self.model)
+            if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.ep_fsdp_device_mesh is not None:
+                processed_state_dict = self.strategy.get_full_state_dict(self.model, rank0_only=True)
+            else:
+                processed_state_dict = self.strategy.get_full_state_dict(self.model)
         else:
             processed_state_dict = self._get_adapter_state_dict_for_save(adapter_name)
 
@@ -3599,6 +3602,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     self.hf_config, self.model_id, receiver=weight_format, device_type=Platform.device_prefix())
             converter = self._weight_converters[weight_format]
             if converter is not None:
+                if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.ep_fsdp_device_mesh is not None:
+                    return converter.convert(weights, expert_shards=self.strategy.iter_ep_expert_shards)
                 return converter.convert(weights)
         return weights
 
