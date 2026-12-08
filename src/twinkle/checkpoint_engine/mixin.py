@@ -240,7 +240,7 @@ class CheckpointEngineMixin:
         device = self.direct_weight_sync_device()
         target = next((row for row in targets if row['device_uuid'] == device), None)
         weights = self._get_weight_generator(
-            base_sync_done=base_sync_done, merge_and_sync=merge_and_sync, model_keys=model_keys)
+            base_sync_done=base_sync_done, merge_and_sync=merge_and_sync, model_keys=model_keys, weight_format='vllm')
         if target is None:
             for _name, _tensor in weights:
                 pass

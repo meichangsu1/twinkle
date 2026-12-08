@@ -281,6 +281,10 @@ class VLLMWeightSender:
                 if lora_mode:
                     current_expert_layer = expert_layer_prefix
 
+                # The receiver reinterprets byte slices with view(dtype). Align the
+                # next weight even when an FP32 scalar precedes an int64 router table.
+                itemsize = weight.element_size()
+                offset += (-offset) % itemsize
                 chunk_offset = 0
                 while chunk_offset < total_nbytes:
                     if offset >= bucket_size:

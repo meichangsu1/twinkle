@@ -375,6 +375,12 @@ class CheckpointEngineManager:
             if not merge_and_sync:
                 logger.info('Base model sync completed, subsequent syncs will be LoRA-only')
 
+    @staticmethod
+    def _weight_export_kwargs(receiver):
+        """Forward a receiver's declared checkpoint format through any full-sync transport."""
+        weight_format = getattr(receiver, 'checkpoint_weight_format', None)
+        return {'weight_format': weight_format} if isinstance(weight_format, str) else {}
+
     def _transfer(self, receiver, receiver_count: int, merge_and_sync: bool, base_sync_done: bool) -> None:
         """One checkpoint-engine round from the model to ``receiver``'s ``receiver_count`` replicas."""
         model_world_size = self.model.device_mesh.world_size
@@ -392,9 +398,11 @@ class CheckpointEngineManager:
         peft_config = self._adapter_config(base_sync_done, merge_and_sync)
 
         self._ensure_model_keys()
+        export_kwargs = self._weight_export_kwargs(receiver)
         _together(
             lambda: self.model.send_weights(
-                base_sync_done=base_sync_done, merge_and_sync=merge_and_sync, model_keys=self._model_keys),
+                base_sync_done=base_sync_done, merge_and_sync=merge_and_sync, model_keys=self._model_keys,
+                **export_kwargs),
             lambda: receiver.receive_weights(base_sync_done=base_sync_done, peft_config=peft_config))
 
         self.model.finalize_checkpoint_engine()
@@ -742,6 +750,7 @@ class CheckpointEngineManager:
             base_sync_done=self.base_sync_done,
             merge_and_sync=merge_and_sync,
             model_keys=self._model_keys,
+            **self._weight_export_kwargs(self.sampler),
         )
         self.sampler.receive_weights(
             weights=weights,

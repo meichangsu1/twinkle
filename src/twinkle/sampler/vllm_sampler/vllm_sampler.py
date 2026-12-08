@@ -56,6 +56,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     """A vLLM-based sampler using VLLMEngine (AsyncLLM); tensor parallelism follows the visible GPUs
     unless set explicitly."""
 
+    checkpoint_weight_format = 'vllm'
 
     def __init__(self,
                  model_id: str,

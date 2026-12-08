@@ -74,6 +74,17 @@ class _Sampler:
         self.loaded.append(list(kwargs['weights']))
 
 
+def test_local_sync_forwards_receiver_weight_format():
+    from twinkle.sampler.vllm_sampler.vllm_sampler import vLLMSampler
+
+    sampler = _Sampler()
+    sampler.checkpoint_weight_format = vLLMSampler.checkpoint_weight_format
+    model = _Model([('weight', 'tensor')])
+    manager = CheckpointEngineManager(model, sampler, mode='naive')
+    manager.sync_weights()
+    assert model.generator_calls[0]['weight_format'] == 'vllm'
+
+
 @pytest.mark.parametrize('requested_mode', ['auto', 'naive'])
 def test_local_sync_streams_generator_without_checkpoint_engine(requested_mode):
     model = _Model([('q_proj.weight', 'base')])
@@ -365,7 +376,8 @@ def test_sampler_receive_weights_selects_direct_or_checkpoint_stream(sampler_bac
     assert sampler.engine.invalidated is (sampler_backend == 'vllm')
 
 
-def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkeypatch):
+@pytest.mark.parametrize('vllm_receiver', [False, True])
+def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkeypatch, vllm_receiver):
     events = []
 
     class _Backend:
@@ -429,6 +441,9 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
 
     model = _ActorModel()
     sampler = _ActorSampler()
+    if vllm_receiver:
+        from twinkle.sampler.vllm_sampler.vllm_sampler import vLLMSampler
+        sampler.checkpoint_weight_format = vLLMSampler.checkpoint_weight_format
 
     def decide_backend(platform=None, mode='standalone'):
         assert mode == 'standalone'
@@ -463,6 +478,11 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
         position['send_submitted'], position['receive_submitted'])
     assert max(position['send_waited'], position['receive_waited']) < position['model_finalize']
     assert position['model_finalize'] < position['sampler_finalize']
+    send_kwargs = next(event[1] for event in events if event[0] == 'send_submitted')
+    if vllm_receiver:
+        assert send_kwargs['weight_format'] == 'vllm'
+    else:
+        assert 'weight_format' not in send_kwargs
     receive_kwargs = next(
         event[1]
         for event in events

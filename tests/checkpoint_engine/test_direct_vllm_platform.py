@@ -131,6 +131,17 @@ def test_direct_shm_fallback_transfers_multiple_buckets_and_publications(monkeyp
     tag = uuid.uuid4().hex[:8]
     monkeypatch.setattr(uuid, 'uuid4', lambda: NS(hex=tag))
 
+    from twinkle.checkpoint_engine import zmq_auth
+    recv_message = zmq_auth.recv_auth_pyobj
+
+    def receive_aligned(socket, key):
+        message = recv_message(socket, key)
+        for entry in message.get('bucket_meta', []):
+            assert entry['offset'] % entry['dtype'].itemsize == 0
+        return message
+
+    monkeypatch.setattr(zmq_auth, 'recv_auth_pyobj', receive_aligned)
+
     class Receiver(extension.TwinkleWorkerExtension):
         def _load_weights(self, weights, **kwargs):
             self.loaded.update((name, tensor.clone()) for name, tensor in weights)
@@ -147,6 +158,7 @@ def test_direct_shm_fallback_transfers_multiple_buckets_and_publications(monkeyp
         worker.loaded = {}
         errors = []
         weights = {'large': torch.full((300_000,), step + 1, dtype=torch.float32),
+                   'scale': torch.tensor([1.0 + step]),
                    'small': torch.arange(7) + step}
 
         def receive():

@@ -34,6 +34,29 @@ def _shard_fp32_modules(model, *, mesh, reshard_after_forward):
         fully_shard(module, mesh=mesh, reshard_after_forward=reshard_after_forward, mp_policy=_build_mp_policy('no'))
 
 
+def _shard_v4_bf16_children(layer, **shard_kwargs):
+    """Group the BF16 subtrees of a V4 decoder block. Its enclosing group owns
+    the FP32 sinks, position biases, norms and hyper-connections, including
+    parameters accessed directly inside forward rather than via a leaf call.
+    """
+    bf16 = []
+
+    def collect(module):
+        dtypes = {param.dtype for param in module.parameters()}
+        if dtypes == {torch.bfloat16}:
+            bf16.append(module)
+        elif torch.bfloat16 in dtypes:
+            if any(p.dtype == torch.bfloat16 for p in module.parameters(recurse=False)):
+                raise ValueError('Unexpected mixed DeepSeek-V4 module with direct BF16 parameters.')
+            for child in module.children():
+                collect(child)
+
+    for child in layer.children():
+        collect(child)
+    if bf16:
+        fully_shard(bf16, **shard_kwargs)
+
+
 class NativeFSDPStrategy(TransformerStrategyBase):
 
     def __init__(self,
@@ -188,6 +211,16 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
             _shard_fp32_modules(model, mesh=fsdp_mesh, reshard_after_forward=reshard_after_forward)
 
+            # The native HF full-parameter BF16 V4 has trainable FP32 islands.
+            # Each FSDP2 reduction group must have one original trainable dtype.
+            v4_bf16 = (type(model).__name__ == 'DeepseekV4ForCausalLM' and not ep_enabled
+                       and self.mixed_precision == 'bf16' and not getattr(model.config, 'quantization_config', None)
+                       and any(p.requires_grad and p.dtype == torch.bfloat16 for p in model.parameters()))
+            if v4_bf16:
+                for module in (model.model.hc_head, model.model.norm):
+                    fully_shard(module, mesh=fsdp_mesh, reshard_after_forward=reshard_after_forward,
+                                mp_policy=_build_mp_policy('no'))
+
             for layer_mod, experts_mod in layer_pairs:
                 layer_mod._fsdp_modules = []
 
@@ -206,11 +239,14 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                         experts_mod.set_gradient_divide_factor(world_size)
                     layer_mod._fsdp_modules.append(experts_mod)
 
+                if v4_bf16:
+                    _shard_v4_bf16_children(layer_mod, mesh=fsdp_mesh, reshard_after_forward=reshard_after_forward,
+                                            mp_policy=mp_policy)
                 fully_shard(
                     layer_mod,
                     mesh=fsdp_mesh,
                     reshard_after_forward=reshard_after_forward,
-                    mp_policy=mp_policy,
+                    mp_policy=_build_mp_policy('no') if v4_bf16 else mp_policy,
                     ignored_params=ignored,
                 )
                 layer_mod._fsdp_modules.append(layer_mod)

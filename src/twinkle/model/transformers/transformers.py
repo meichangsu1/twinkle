@@ -416,6 +416,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if model_id is not None:
             model_id = HubOperation.download_model(model_id, revision=kwargs.get('revision'))
         self.model_id = model_id
+        self._weight_converters = {}
         self._model_loader = model_loader
         # pop: tokenizer_id is not a from_pretrained argument, so it must not leak into the model
         # construction kwargs below.
@@ -3493,6 +3494,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         base_sync_done: bool = False,
         merge_and_sync: bool = False,
         model_keys: List[str] = None,
+        weight_format: Optional[str] = None,
         **kwargs,
     ):
         if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
@@ -3586,7 +3588,19 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         print_weight_example(names)
                     yield from buckets()
 
-        return weight_generator()
+        weights = weight_generator()
+        if weight_format is None and kwargs.get('for_vllm'):
+            weight_format = 'vllm'  # Compatibility with earlier direct-sync callers.
+        if merge_and_sync and weight_format:
+            from .weight_converters import create_weight_converter
+
+            if weight_format not in self._weight_converters:
+                self._weight_converters[weight_format] = create_weight_converter(
+                    self.hf_config, self.model_id, receiver=weight_format, device_type=Platform.device_prefix())
+            converter = self._weight_converters[weight_format]
+            if converter is not None:
+                return converter.convert(weights)
+        return weights
 
     # ── Paired EMA support (policy→reference via checkpoint-engine) ─────────
     # send_weights / prepare_ema_sender / receive_weights_ema are inherited; the hooks below feed them.
