@@ -8,6 +8,18 @@ import json
 from .base import WeightConverter
 
 
+# HF 5.14 flattens both the indexer and its compressor into one runtime
+# module. Its reverse prefix rules alone cannot recover the release layout.
+_INDEXER_RELEASE_KEYS = {
+    'kv_proj.weight': 'compressor.wkv.weight',
+    'gate_proj.weight': 'compressor.wgate.weight',
+    'kv_norm.weight': 'compressor.norm.weight',
+    'position_bias': 'compressor.ape',
+    'q_b_proj.weight': 'wq_b.weight',
+    'scorer.weights_proj.weight': 'weights_proj.weight',
+}
+
+
 def _checkpoint_origin_names(model_dir, mapping):
     """Invert load-time renames over safetensors headers, without loading any weights."""
     from safetensors import safe_open
@@ -80,4 +92,8 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
                 # Without an index HF's reverse compressor norm rule is ambiguous.
                 yield key.replace('.self_attn.', '.attn.'), tensor
             else:
-                yield from revert_weight_conversion(self.context, {key: tensor}).items()
+                layer, indexer, leaf = key.partition('.self_attn.compressor.indexer.')
+                if indexer and leaf in _INDEXER_RELEASE_KEYS:
+                    yield f'{layer}.attn.indexer.{_INDEXER_RELEASE_KEYS[leaf]}', tensor
+                else:
+                    yield from revert_weight_conversion(self.context, {key: tensor}).items()

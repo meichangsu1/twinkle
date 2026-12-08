@@ -57,6 +57,27 @@ def _shard_v4_bf16_children(layer, **shard_kwargs):
         fully_shard(bf16, **shard_kwargs)
 
 
+def _align_v4_meta_dtypes(model):
+    """Plan the same FSDP groups on meta ranks as on the pretrained loading rank."""
+    # from_config may leave norms/HC parameters in BF16 that from_pretrained
+    # restores in FP32. The subsequent assign=True broadcast uses the source
+    # dtypes, so the groups must already reflect those dtypes before fully_shard.
+    layout = [{name: p.dtype for name, p in model.named_parameters()} if dist.get_rank() == 0 else None]
+    dist.broadcast_object_list(layout, src=0)
+    for name, param in model.named_parameters():
+        dtype = layout[0][name]
+        if param.dtype != dtype:
+            if not param.is_meta:
+                raise ValueError(f"DeepSeek-V4 loading ranks disagree on {name}: {param.dtype} vs {dtype}.")
+            param.data = param.detach().to(dtype=dtype)
+
+
+def _v4_norm_output_dtype(module, inputs, output):
+    # HF 5.14 RMSNorm multiplies an FP32 weight *after* casting the activation
+    # back to its input dtype, promoting the result before the next BF16 linear.
+    return output.to(inputs[0].dtype)
+
+
 class NativeFSDPStrategy(TransformerStrategyBase):
 
     def __init__(self,
@@ -154,6 +175,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     _unbind_optimizer_params(optimizer)
 
             use_meta = self.use_rank0_pretrained_broadcast()
+            v4_bf16 = (type(model).__name__ == 'DeepseekV4ForCausalLM' and not ep_enabled
+                       and self.mixed_precision == 'bf16' and not getattr(model.config, 'quantization_config', None))
 
             original_sd = None
             saved_buffers = None
@@ -161,6 +184,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             adapter_full_sd = {}
             if use_meta:
                 is_source_rank = self.is_pretrained_loading_source()
+                if v4_bf16:
+                    _align_v4_meta_dtypes(model)
                 if ep_enabled and self._rank0_pre_ep_full_state_dict is not None:
                     original_sd = self._rank0_pre_ep_full_state_dict if is_source_rank else {}
                 else:
@@ -213,10 +238,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
             # The native HF full-parameter BF16 V4 has trainable FP32 islands.
             # Each FSDP2 reduction group must have one original trainable dtype.
-            v4_bf16 = (type(model).__name__ == 'DeepseekV4ForCausalLM' and not ep_enabled
-                       and self.mixed_precision == 'bf16' and not getattr(model.config, 'quantization_config', None)
-                       and any(p.requires_grad and p.dtype == torch.bfloat16 for p in model.parameters()))
+            v4_bf16 = v4_bf16 and any(p.requires_grad and p.dtype == torch.bfloat16 for p in model.parameters())
             if v4_bf16:
+                for module in model.modules():
+                    if type(module).__name__ == 'DeepseekV4RMSNorm' and module.weight.dtype == torch.float32:
+                        module.register_forward_hook(_v4_norm_output_dtype)
                 for module in (model.model.hc_head, model.model.norm):
                     fully_shard(module, mesh=fsdp_mesh, reshard_after_forward=reshard_after_forward,
                                 mp_policy=_build_mp_policy('no'))

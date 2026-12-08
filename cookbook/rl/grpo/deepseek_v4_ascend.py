@@ -75,6 +75,9 @@ def build_actor(model_id, actor_mesh, template):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model-dir', type=Path, required=True)
+    parser.add_argument('--dataset-path', type=Path,
+                        help='Local GSM8K training data (e.g. train.jsonl or train.parquet) with question and answer '
+                             'columns. Defaults to the ModelScope GSM8K train split.')
     parser.add_argument('--npus', type=int, required=True)
     parser.add_argument('--npus-per-node', type=int, required=True)
     parser.add_argument('--tp', type=int, required=True)
@@ -92,6 +95,13 @@ def main():
         parser.error('rollout-memory-utilization must be in (0, 1].')
     if not 1 <= args.max_new_tokens < 2048:
         parser.error('max-new-tokens must be positive and leave room for the prompt in the 2048-token context.')
+    if args.dataset_path is None:
+        dataset_meta = DatasetMeta('ms://modelscope/gsm8k', subset_name='main', split='train')
+    else:
+        dataset_path = args.dataset_path.expanduser().resolve()
+        if not dataset_path.exists():
+            parser.error(f'Local dataset not found: {dataset_path}')
+        dataset_meta = DatasetMeta(dataset_id=str(dataset_path))
     path = args.model_dir.resolve(strict=True)
     validate_snapshot(path)
     model_id = str(path)
@@ -103,7 +113,9 @@ def main():
     actor_mesh = DeviceMesh.from_sizes(fsdp_size=args.npus, device_type='npu')
     replicas = args.npus // args.tp
     rollout_mesh = DeviceMesh.from_sizes(dp_size=replicas, device_type='npu')
-    dataset = Dataset(DatasetMeta('ms://modelscope/gsm8k', subset_name='main', split='train'))
+    dataset = Dataset(dataset_meta)
+    if not len(dataset):
+        raise ValueError('The training dataset is empty.')
     dataset.map(GSM8KProcessor())
     reward = GSM8KAccuracyReward()
     advantage = GRPOAdvantage(num_generations=args.group_size, scale_rewards='group')

@@ -64,6 +64,10 @@ def test_ascend_v4_checkpoint_layout():
         layer + 'self_attn.sinks': 'layers.3.attn.attn_sink',
         layer + 'self_attn.compressor.kv_norm.weight': 'layers.3.attn.compressor.norm.weight',
         layer + 'self_attn.compressor.indexer.kv_proj.weight': 'layers.3.attn.indexer.compressor.wkv.weight',
+        layer + 'self_attn.compressor.indexer.gate_proj.weight': 'layers.3.attn.indexer.compressor.wgate.weight',
+        layer + 'self_attn.compressor.indexer.kv_norm.weight': 'layers.3.attn.indexer.compressor.norm.weight',
+        layer + 'self_attn.compressor.indexer.position_bias': 'layers.3.attn.indexer.compressor.ape',
+        layer + 'self_attn.compressor.indexer.q_b_proj.weight': 'layers.3.attn.indexer.wq_b.weight',
         layer + 'self_attn.compressor.indexer.scorer.weights_proj.weight': 'layers.3.attn.indexer.weights_proj.weight',
     }
     weights = {key: other for key in names}
@@ -116,8 +120,10 @@ def test_origin_names_and_expert_views(tmp_path, sharded):
             assert tensor.untyped_storage().data_ptr() == gate_up.untyped_storage().data_ptr()
 
 
-def _train_tiny_actor(rank, rendezvous):
+def _train_tiny_actor(rank, rendezvous, checkpoint_dir=None):
+    import os
     import torch.distributed as dist
+    from accelerate import init_empty_weights
     from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
     from twinkle import DeviceMesh
@@ -133,11 +139,30 @@ def _train_tiny_actor(rank, rendezvous):
             partial_rotary_factor=0.5, max_position_embeddings=128, use_cache=False,
             layer_types=['heavily_compressed_attention', 'compressed_sparse_attention'])
         torch.manual_seed(42)
-        model = DeepseekV4ForCausalLM._from_config(config, dtype=torch.bfloat16, attn_implementation='eager')
+        init_kwargs = dict(dtype=torch.bfloat16, attn_implementation='eager')
+        if checkpoint_dir is None:
+            model = DeepseekV4ForCausalLM._from_config(config, **init_kwargs)
+            sink_dtype = model.model.layers[0].self_attn.sinks.dtype
+        else:
+            os.environ.update(LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE='2')
+            sink_dtype = torch.float32
+            if rank == 0:
+                DeepseekV4ForCausalLM._from_config(config, **init_kwargs).save_pretrained(checkpoint_dir)
+                model = DeepseekV4ForCausalLM.from_pretrained(checkpoint_dir, **init_kwargs)
+                assert model.model.layers[0].input_layernorm.weight.dtype == torch.float32
+            else:
+                with init_empty_weights(include_buffers=False):
+                    model = DeepseekV4ForCausalLM._from_config(config, **init_kwargs)
+                # Reproduce the 5.14 meta constructor layout even on HF versions
+                # that now explicitly construct this norm in FP32.
+                model.model.layers[0].input_layernorm.bfloat16()
         strategy = NativeFSDPStrategy(device_mesh=DeviceMesh.from_sizes(fsdp_size=2, device_type='cpu'),
-                                      mixed_precision='bf16', enable_ep=False)
+                                      mixed_precision='bf16', enable_ep=False,
+                                      memory_efficient_init=checkpoint_dir is not None)
         optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
         model, optimizer = strategy.wrap_model(model, optimizer)
+        if checkpoint_dir is not None:
+            assert model.model.layers[0].input_layernorm.weight.dtype == torch.float32
         ids = torch.randint(2, 32, (1, 8))
         model(ids).logits.float().square().mean().backward()
         optimizer.step()
@@ -146,11 +171,13 @@ def _train_tiny_actor(rank, rendezvous):
         converter = create_weight_converter(config, None, receiver='vllm', device_type='npu')
         keys = dict(converter.convert(weights))
         assert keys['layers.0.ffn.experts.1.w2.weight'].dtype == torch.bfloat16
-        assert keys['layers.0.attn.attn_sink'].dtype == torch.float32
+        assert keys['layers.0.attn.attn_sink'].dtype == sink_dtype
     finally:
         dist.destroy_process_group()
 
 
-def test_full_parameter_v4_fsdp_step_and_export(tmp_path):
+@pytest.mark.parametrize('pretrained', [False, True])
+def test_full_parameter_v4_fsdp_step_and_export(tmp_path, pretrained):
     pytest.importorskip('transformers.models.deepseek_v4')
-    torch.multiprocessing.spawn(_train_tiny_actor, args=((tmp_path / 'pg').as_uri(),), nprocs=2)
+    checkpoint_dir = str(tmp_path / 'checkpoint') if pretrained else None
+    torch.multiprocessing.spawn(_train_tiny_actor, args=((tmp_path / 'pg').as_uri(), checkpoint_dir), nprocs=2)
