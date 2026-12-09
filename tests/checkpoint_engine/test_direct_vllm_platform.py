@@ -253,14 +253,37 @@ def test_wrapped_expert_loader_preserves_unhandled_checkpoint_names(monkeypatch,
 
 def test_dsa_forward_refs_follow_installed_lora_wrappers():
     from twinkle.patch.vllm_moe_loader import VLLMMoEWeights
-    original = torch.nn.Linear(2, 2)
-    wrapped = torch.nn.Sequential()
-    wrapped.add_module('base_layer', original)
-    impl = NS(wq_a=original, cv_wq_a=NS(linear=original))
-    attention = NS(wq_a=wrapped, dsa_attn=NS(dsa_attn=NS(impl=impl)))
+
+    class Adapter(torch.nn.Module):
+        def __init__(self, base):
+            super().__init__()
+            self.base_layer = base
+
+        def forward(self, x):
+            return self.base_layer(x) + x.sum(dim=-1, keepdim=True)
+
+    class BF16CV:
+        # The two BF16 paths in Ascend CVLinearWrapper.matmul().
+        def __init__(self, linear):
+            self.linear = linear
+            self._has_communication = False
+
+        def matmul(self, x):
+            if self._has_communication:
+                return self.linear.forward(x)
+            return self.linear.quant_method.apply(self.linear, x, None)
+
+    original = torch.nn.Identity()
+    wrapped = Adapter(original)
+    plain_cv = BF16CV(original)
+    impl = NS(wq_a=original, cv_wq_a=BF16CV(original), wkv=original, cv_wkv=plain_cv)
+    attention = NS(wq_a=wrapped, wkv=original, dsa_attn=NS(dsa_attn=NS(impl=impl)))
     model = NS(config=NS(model_type='deepseek_v4'), named_modules=lambda: [('model.layers.0.self_attn', attention)])
     VLLMMoEWeights()(model)
-    assert impl.wq_a is impl.cv_wq_a.linear is wrapped
+    x = torch.tensor([[1., 2.]], dtype=torch.bfloat16)
+    torch.testing.assert_close(impl.cv_wq_a.matmul(x), x + 3)
+    torch.testing.assert_close(impl.wq_a(x), x + 3)
+    assert plain_cv.linear is original and not plain_cv._has_communication
 
 
 def test_v028_per_core_rpc_keeps_every_dp_reply():

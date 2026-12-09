@@ -15,6 +15,7 @@ import argparse
 import json
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from peft import LoraConfig
 from safetensors import safe_open
@@ -23,7 +24,7 @@ import twinkle
 from twinkle import DeviceGroup, DeviceMesh, get_logger
 from twinkle.advantage import GRPOAdvantage
 from twinkle.checkpoint_engine import CheckpointEngineManager
-from twinkle.data_format import SamplingParams
+from twinkle.data_format import SamplingParams, ground_truth
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import TransformersModel
 from twinkle.model.transformers.weight_converters.deepseek_v4 import ATTENTION_ADAPTER_MODULES
@@ -76,6 +77,31 @@ def training_rows(responses, group_size, step):
                              response_positions=positions, stop_reason=seq.stop_reason, truncated=seq.stop_reason == 'length',
                              rollout_logps=[position[0][1] for position in seq.logprobs]))
     return rows
+
+
+def save_rollouts(output_dir, step, policy_version, rows):
+    """Publish one JSONL file per sampled step before training starts."""
+    path = Path(output_dir) / 'rollouts' / f'step-{step}.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp) / path.name
+        with pending.open('w', encoding='utf-8') as stream:
+            for row in rows:
+                record = {
+                    'step': step,
+                    'policy_version': policy_version,
+                    'episode_id': row['episode_id'],
+                    'group_key': row['group_key'],
+                    'messages': row['messages'],
+                    'ground_truth': ground_truth(row),
+                    'reward': row['rewards']['orm']['accuracy'],
+                    'stop_reason': row['stop_reason'],
+                    'response_token_ids': row['response_token_ids'],
+                    'rollout_logps': row['rollout_logps'],
+                }
+                stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+        pending.replace(path)
+    return path
 
 
 def build_actor(model_id, actor_mesh, template, args):
@@ -139,7 +165,8 @@ def main():
                              'Use actor NPUs / group-size for one training sequence per actor rank.')
     parser.add_argument('--max-new-tokens', type=int, default=1024,
                         help='Maximum generated tokens per response (use 64 for a short smoke test).')
-    parser.add_argument('--output-dir', default='output/dsv4-grpo')
+    parser.add_argument('--output-dir', default='output/dsv4-grpo',
+                        help='Save checkpoints here and scored samples in rollouts/step-N.jsonl after each rollout.')
     args = parser.parse_args()
     colocate = args.mode == 'colocate'
     if not colocate and (args.npus_per_node < 1 or args.npus % (2 * args.npus_per_node)):
@@ -225,12 +252,14 @@ def main():
                 raise RuntimeError('Missing GRPO prompt responses.')
             rows = training_rows(responses, args.group_size, step)
             consumed += len(prompts)
-            if colocate:
-                sampler.sleep(level=1)
-                actor.reload_to_gpu()
             rewards = reward(rows)
             for row, value in zip(rows, rewards, strict=True):
                 row['rewards'] = {'orm': {'accuracy': value}}
+            rollout_path = save_rollouts(args.output_dir, step + 1, version, rows)
+            logger.info('Saved %d rollout samples to %s', len(rows), rollout_path)
+            if colocate:
+                sampler.sleep(level=1)
+                actor.reload_to_gpu()
             rows, _ = advantage(rows)
             shortest, actor_width = pad_actor_rows(rows)
             logger.info('step=%d stage=forward_backward min_seq_len=%d actor_seq_len=%d', step + 1, shortest,

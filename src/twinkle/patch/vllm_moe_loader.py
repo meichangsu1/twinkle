@@ -99,6 +99,9 @@ def _bind_dsv4_attention_adapters(model):
             cv = getattr(impl, f'cv_{leaf}', None)
             if cv is not None and getattr(cv, 'linear', None) is original:
                 cv.linear = wrapped
+                # CVLinearWrapper uses this branch to pass x through quantize() and call
+                # linear.forward() in matmul(). Its split path bypasses LoRA via quant_method.
+                cv._has_communication = True
 
 
 class VLLMMoEWeights(Patch):

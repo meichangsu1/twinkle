@@ -1,9 +1,10 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import json
 from unittest.mock import Mock, call
 
 import pytest
 
-from cookbook.rl.grpo.deepseek_v4_ascend import sync_initial_weights, training_rows
+from cookbook.rl.grpo.deepseek_v4_ascend import save_rollouts, sync_initial_weights, training_rows
 from twinkle.advantage import GRPOAdvantage
 from twinkle.data_format.sampling import SampledSequence, SampleResponse
 from twinkle.processor.trajectory import pad_actor_rows
@@ -45,3 +46,24 @@ def test_variable_length_rollouts_preserve_response_frame_through_grpo():
     sequences[0].logprobs = [[(99, -3.5)]]
     with pytest.raises(RuntimeError, match='actor labels disagree'):
         training_rows([response], 2, 1)
+
+
+def test_save_rollouts_keeps_complete_scored_samples_on_retry(tmp_path):
+    messages = [{'role': 'user', 'content': '一加一？'}, {'role': 'assistant', 'content': '计算\n#### 2'}]
+    row = dict(episode_id='0-0-0', group_key=0, messages=messages, user_data=[('ground_truth', '2')],
+               rewards={'orm': {'accuracy': 1.0}}, stop_reason='stop', response_token_ids=[7], rollout_logps=[-0.2])
+    truncated = dict(row, episode_id='0-0-1', stop_reason='length', response_token_ids=[3, 4],
+                     messages=[messages[0], {'role': 'assistant', 'content': '还没算完'}],
+                     rewards={'orm': {'accuracy': 0.0}}, rollout_logps=[-0.1, -0.3])
+    path = save_rollouts(tmp_path, 1, 3, [row, truncated])
+    assert path == tmp_path / 'rollouts' / 'step-1.jsonl'
+    first, second = map(json.loads, path.read_text(encoding='utf-8').splitlines())
+    assert first == dict(step=1, policy_version=3, episode_id='0-0-0', group_key=0, messages=messages,
+                         ground_truth=2, reward=1.0, stop_reason='stop', response_token_ids=[7], rollout_logps=[-0.2])
+    assert second['stop_reason'] == 'length' and second['reward'] == 0.0
+    original = path.read_bytes()
+    with pytest.raises(KeyError):
+        save_rollouts(tmp_path, 1, 3, [truncated, {}])
+    assert path.read_bytes() == original
+    save_rollouts(tmp_path, 1, 3, [truncated])
+    assert list(map(json.loads, path.read_text(encoding='utf-8').splitlines())) == [second]
