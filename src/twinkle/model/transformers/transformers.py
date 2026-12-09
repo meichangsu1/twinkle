@@ -11,6 +11,7 @@ import torch.distributed as dist
 import transformers
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
+from functools import cached_property
 from peft import PeftConfig, PeftModel, get_peft_model
 from peft.utils import load_peft_weights
 from safetensors.torch import save_file
@@ -458,7 +459,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self.model = model_cls.from_config(self.hf_config, **kwargs)
         elif self._should_init_empty_pretrained_model_on_this_rank():
             self.model = self._init_empty_model_from_config(model_cls, **kwargs)
-            self._maybe_enable_streaming_checkpoint_load(model_cls, **kwargs)
         else:
             load_kwargs = {**kwargs, **self.strategy.init_kwargs()}
             with self.strategy.pretrained_load_context():
@@ -662,79 +662,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         use_rank0_broadcast = getattr(self.strategy, 'use_rank0_pretrained_broadcast', lambda: False)
         if not (use_rank0_broadcast() and dist.is_available() and dist.is_initialized()):
             return False
-        if self._streaming_checkpoint_static_eligible():
-            # With a readable checkpoint layout every rank builds on meta and reads only
-            # its own shard; no rank loads the full model for broadcast.
-            return True
         return not self.strategy.is_pretrained_loading_source()
-
-    def _streaming_checkpoint_static_eligible(self) -> bool:
-        """Static gate for the checkpoint shard load, evaluated before model construction."""
-        eligible = getattr(self, '_streaming_checkpoint_eligible', None)
-        if eligible is None:
-            eligible = False
-            if (self._model_loader is None and self.model_id is not None
-                    and isinstance(self.strategy, NativeFSDPStrategy)):
-                from twinkle.model.transformers.checkpoint_layout import CheckpointLayout
-
-                eligible = CheckpointLayout.supports_model_dir(
-                    self.model_id, getattr(self.hf_config, 'model_type', None))
-            self._streaming_checkpoint_eligible = eligible
-        return eligible
-
-    def _maybe_enable_streaming_checkpoint_load(self, model_cls, **kwargs) -> None:
-        """Switch the rank0 broadcast load to per-shard checkpoint reads when the layout allows.
-
-        Every rank just built the model on meta because the static gate passed. If the
-        checkpoint layout cannot reproduce this model (unsupported conversion ops, missing
-        sources, dtype or shape mismatches), the node-local source rank rebuilds the model
-        with from_pretrained and the broadcast path runs unchanged.
-        """
-        if not self._streaming_checkpoint_static_eligible():
-            return
-        from twinkle.model.transformers.checkpoint_layout import CheckpointLayout
-
-        layout = CheckpointLayout.from_model_dir(
-            self.model_id,
-            model_type=getattr(self.hf_config, 'model_type', None),
-            runtime_keys=self.model.state_dict().keys(),
-            base_model_prefix=getattr(self.model, 'base_model_prefix', None))
-        if layout is not None and not self._checkpoint_layout_covers_model(layout):
-            layout = None
-        if layout is not None:
-            self.strategy.set_streaming_checkpoint_layout(layout)
-            logger.info('Native FSDP will materialize FSDP/EP shards by reading the safetensors '
-                        'checkpoint directly on every rank.')
-            return
-        if self.strategy.is_pretrained_loading_source():
-            logger.info('Checkpoint layout does not cover this model; the node-local source rank '
-                        'falls back to from_pretrained + broadcast.')
-            load_kwargs = {**kwargs, **self.strategy.init_kwargs()}
-            with self.strategy.pretrained_load_context():
-                self.model = model_cls.from_pretrained(self.model_id, config=self.hf_config, **load_kwargs)
-
-    def _checkpoint_layout_covers_model(self, layout) -> bool:
-        """Every parameter/buffer resolves to a layout source with the meta model's dtype."""
-        from twinkle.model.transformers.checkpoint_layout import TensorSource
-        from twinkle.model.transformers.strategy.native_fsdp import _resolve_full_state_source_key
-
-        for name, tensor in self.model.state_dict().items():
-            try:
-                source_key = _resolve_full_state_source_key(name, layout.sources)
-            except KeyError:
-                return False
-            source = layout.sources[source_key]
-            if source.dtype != tensor.dtype:
-                return False
-            if isinstance(source, TensorSource) and tuple(source.shape) != tuple(tensor.shape):
-                # Only a vocab-widened input embedding (extra rows are mean-filled at load).
-                widened = (len(source.shape) == tensor.dim() and tuple(source.shape[1:]) == tuple(tensor.shape[1:])
-                           and source.shape[0] < tensor.shape[0])
-                if not widened:
-                    return False
-            elif not isinstance(source, TensorSource) and tuple(source.shape) != tuple(tensor.shape):
-                return False
-        return True
 
     def _init_empty_model_from_config(self, model_cls, *, model_loader=None, processor=None, **kwargs):
         from accelerate import init_empty_weights
@@ -984,11 +912,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._ensure_optimizer_dp_groups()
         model = self.strategy.unwrap_model(self.model)
         ep_fsdp_mesh = getattr(self.strategy, 'ep_fsdp_device_mesh', None)
+        reuse_source_storage = (isinstance(self.strategy, NativeFSDPStrategy)
+                                and self.strategy.can_reuse_pre_ep_tensor_storage())
         apply_expert_parallel(
             model,
             self.device_mesh,
             config=self._expert_parallel_config,
             ep_fsdp_device_mesh=ep_fsdp_mesh,
+            clone_tensor_expert_weights=not reuse_source_storage,
         )
         self._expert_parallel_applied = True
 
@@ -2774,7 +2705,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         rollout_adapter = None
         if is_master and kwargs.get('save_rollout_adapter'):
-            converter = self._weight_converter('vllm', Platform.get_platform().__name__)
+            converter = self._rollout_weight_converter
             if not converter or peft_config is None:
                 raise ValueError('Saving a rollout adapter requires a matching weight converter and a PEFT adapter.')
             # These are already gathered CPU tensors. Capture layout metadata before the async writer starts.
@@ -3160,6 +3091,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')
 
+        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+            self._lazy_wrap_model()
         self.load(checkpoint_dir, adapter_name=adapter_name)
 
         if resume_only_model:
@@ -3191,7 +3124,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         return self._get_trainable_parameters(kwargs.pop('adapter_name', self._get_default_group()))
 
     @remote_function(collect='first', lazy_collect=False)
-    def get_peft_config_dict(self, adapter_name: str = None, **export_format) -> dict:
+    def get_peft_config_dict(self, adapter_name: str = None) -> dict:
         """Return the PEFT config as a dict for vLLM's PEFTHelper.
 
         Used by CheckpointEngineManager to pass peft_config to the sampler
@@ -3211,22 +3144,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if isinstance(config, dict):
             config = config.get(adapter_name, next(iter(config.values())))
         config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
-        converter = self._weight_converter(**export_format) if export_format else None
+        converter = self._rollout_weight_converter
         return converter.convert_adapter_config(config) if converter else config
 
-    def _weight_converter(self, weight_format=None, device_type=None):
-        if not weight_format:
-            return None
+    @cached_property
+    def _rollout_weight_converter(self):
         from .weight_converters import create_weight_converter
 
-        cache = self.__dict__.setdefault('_export_converters', {})
-        key = (weight_format, device_type)
-        if key not in cache:
-            cache[key] = create_weight_converter(self.hf_config, self.model_id, weight_format=weight_format,
-                                                 device_type=device_type,
-                                                 checkpoint_layout=getattr(self.strategy, '_streaming_checkpoint_layout', None))
-        return cache[key]
-
+        return create_weight_converter(self.hf_config, self.model_id)
 
     @remote_function(collect='first', lazy_collect=False)
     @timed
@@ -3575,10 +3500,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     # prepare_checkpoint_engine / init_checkpoint_process_group / finalize_checkpoint_engine are
     # inherited from CheckpointEngineMixin; the weight generator is shared by both sync paths.
 
-    @remote_function(dispatch='all', collect='none', lazy_collect=False)
-    def materialize_model(self) -> None:
-        """Finish deferred sharding and weight loading before checkpoint restore or CPU offload."""
-        self._lazy_wrap_model()
+    def _offload_model_to_cpu(self, *, offload_optimizer: bool) -> None:
+        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+            self._lazy_wrap_model()
+        super()._offload_model_to_cpu(offload_optimizer=offload_optimizer)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def prepare_for_lending(self) -> None:
@@ -3607,8 +3532,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         base_sync_done: bool = False,
         merge_and_sync: bool = False,
         model_keys: List[str] = None,
-        weight_format: str = None,
-        device_type: str = None,
         **kwargs,
     ):
         if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
@@ -3621,7 +3544,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # vLLM base_layer renaming) lives in twinkle.checkpoint_engine.weight_keys.
         model = self.strategy.unwrap_model(self.model)
 
-        converter = self._weight_converter(weight_format, device_type) if weight_format else None
+        converter = self._rollout_weight_converter
         if converter and base_sync_done and not merge_and_sync:
             state = self._get_adapter_state_dict_for_save(adapter_name)
             return converter.convert_adapter(state.items(), receiver_keys=model_keys,

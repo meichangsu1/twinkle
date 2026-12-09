@@ -63,6 +63,7 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
         # Keep device helpers on CPU even when the host has an accelerator.
         with patch.object(Platform, 'get_local_device', return_value='cpu'), \
                 patch.object(Platform, 'device_backend', return_value='gloo'), \
+                patch.object(native_fsdp.socket, 'gethostname', return_value=f'node-{rank // 2}'), \
                 patch.object(Torch, '_device_module', return_value=None):
             initialize(mode='local', global_device_mesh=mesh,
                        groups=[DeviceGroup(name='default', ranks=list(range(world_size)), device_type='cpu')])
@@ -72,24 +73,10 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
                 model_id=directory, device_mesh=mesh, strategy='native_fsdp', memory_efficient_init=True,
                 mixed_precision='no', gradient_checkpointing=False, dtype=torch.float32,
                 fsdp_config=({'expert_parallel': {'enabled': True, 'ep_size': ep_size}} if ep_size > 1 else {}))
-            # Rank 0 may stay on meta (checkpoint shard load), so take the initial-weight
-            # reference from from_pretrained on every rank instead of cloning rank 0.
-            import transformers as hf_transformers
-            reference_cls = (hf_transformers.Qwen3_5MoeForConditionalGeneration if ep_size > 1
-                             else hf_transformers.Qwen2ForCausalLM)
-            reference = reference_cls.from_pretrained(directory)
-            checkpoint = {name: tensor.detach().cpu().clone()
-                          for name, tensor in reference.state_dict().items()}
-            del reference
-            # TransformersModel widens the input embedding to the tokenizer vocab with
-            # mean-filled rows; mirror that in the reference.
-            embed_name = next(name for name, p in wrapper.model.named_parameters()
-                              if p is wrapper.model.get_input_embeddings().weight)
-            target_rows = wrapper.model.get_input_embeddings().weight.shape[0]
-            if target_rows > checkpoint[embed_name].shape[0]:
-                base = checkpoint[embed_name]
-                extra = base.mean(dim=0, keepdim=True).expand(target_rows - base.shape[0], -1)
-                checkpoint[embed_name] = torch.cat([base, extra])
+            checkpoint_holder = [{name: tensor.detach().cpu().clone()
+                                  for name, tensor in wrapper.model.state_dict().items()} if rank == 0 else None]
+            dist.broadcast_object_list(checkpoint_holder, src=0)
+            checkpoint = checkpoint_holder[0]
             lora = LoraConfig(r=2, lora_alpha=4, target_modules=['q_proj'])
             if ep_size > 1:
                 lora.target_parameters = ['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']
@@ -97,8 +84,7 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
             wrapper.add_adapter_to_model('default', lora)
             wrapper.set_optimizer('AdamW', lr=1e-4)
             assert not wrapper._model_wrapped
-            streaming = wrapper.strategy.use_streaming_checkpoint_load()
-            assert any(parameter.is_meta for parameter in wrapper.model.parameters()) == (streaming or rank != 0)
+            assert any(parameter.is_meta for parameter in wrapper.model.parameters()) == (rank % 2 != 0)
 
             experts = _detect_ep_expert_names(wrapper.model)
             expected_shapes = {}
@@ -109,8 +95,11 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
                 shape = list(tensor.shape)
                 if name in experts:
                     shape[_ep_expert_state_dict_gather_dim(name)] *= ep_size
+                elif rank == 0:
+                    expected_replicated[name] = tensor.detach().cpu().clone()
                 expected_shapes[name] = tuple(shape)
             expected_shapes = normalize_adapter_keys(expected_shapes, 'default')
+            expected_replicated = normalize_adapter_keys(expected_replicated, 'default')
 
             # First model use: no forward may initialize FSDP before v0; EP-local weights stay
             # on meta until FSDP describes their shards (moving all experts first can OOM).
@@ -126,17 +115,10 @@ def _save_initial_snapshot(rank, directory, ep_size, export_first=False):
                 path = wrapper.save('v0', output_dir=str(Path(directory) / 'snapshots'),
                                     adapter_name='default', save_optimizer=False)
             assert wrapper._model_wrapped
+            assert wrapper.strategy._rank0_pre_ep_full_state_dict is None
             assert all(not parameter.is_meta for parameter in wrapper.model.parameters())
             optimizer = wrapper.optimizer_group['default'].optimizer
             assert all(not parameter.is_meta for group in optimizer.param_groups for parameter in group['params'])
-            # Replicated adapter values are identical on every rank after the load; capture them
-            # post-wrap because no rank necessarily materialized them before wrapping.
-            for name, tensor in wrapper.model.named_parameters():
-                if not is_saveable_adapter_key(name) or '.default.' not in name or name in experts:
-                    continue
-                full = tensor.full_tensor() if hasattr(tensor, 'full_tensor') else tensor
-                expected_replicated[name] = full.detach().cpu().clone()
-            expected_replicated = normalize_adapter_keys(expected_replicated, 'default')
             # Deferred placement must preserve both replicated and expert weights.
             for name, tensor in wrapper.model.state_dict().items():
                 if is_lora_state_key(name):

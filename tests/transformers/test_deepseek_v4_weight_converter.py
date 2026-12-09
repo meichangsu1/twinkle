@@ -11,8 +11,7 @@ pytest.importorskip('transformers.models.deepseek_v4')
 
 
 def _converter(model_dir=None):
-    return create_weight_converter(SimpleNamespace(model_type='deepseek_v4'), model_dir,
-                                   weight_format='vllm', device_type='NPU')
+    return create_weight_converter(SimpleNamespace(model_type='deepseek_v4'), model_dir)
 
 
 def _tiny_config(experts=4):
@@ -64,16 +63,54 @@ def _expert_layouts(peft_model):
     }
 
 
-@pytest.mark.parametrize(('model_type', 'weight_format', 'device', 'quantization'), [
-    ('llama', 'vllm', 'npu', None),
-    ('deepseek_v4', 'vllm', 'cuda', None),
-    ('deepseek_v4', 'sglang', 'npu', None),
-    ('deepseek_v4', None, 'npu', None),
-    ('deepseek_v4', 'vllm', 'npu', {'quant_method': 'fp8'}),
+@pytest.mark.parametrize(('model_type', 'quantization', 'expert_dtype'), [
+    ('llama', None, None),
+    ('deepseek_v4', {'quant_method': 'fp8'}, None),
+    ('deepseek_v4', None, 'fp4'),
+    ('deepseek_v4', None, 'fp8'),
 ])
-def test_unmatched_export_uses_default_layout(model_type, weight_format, device, quantization):
-    config = SimpleNamespace(model_type=model_type, quantization_config=quantization)
-    assert create_weight_converter(config, None, weight_format=weight_format, device_type=device) is None
+def test_unmatched_export_uses_default_layout(model_type, quantization, expert_dtype):
+    config = SimpleNamespace(model_type=model_type, quantization_config=quantization, expert_dtype=expert_dtype)
+    assert create_weight_converter(config, None) is None
+
+
+def test_actor_selects_rollout_layout_for_sync_and_save(tmp_path):
+    from safetensors.torch import load_file
+    from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    model, config = _tiny_lora_actor()
+    actor = object.__new__(TransformersModel)
+    torch.nn.Module.__init__(actor)
+    actor.model = model
+    actor.model_id = None
+    actor.hf_config = model.config
+    actor.strategy = NativeFSDPStrategy(enable_ep=False)
+    actor.optimizer_group = {'default': SimpleNamespace(adapter_config=config, cur_step=1, template=None)}
+    actor._default_tokenizer = SimpleNamespace(save_pretrained=lambda _: None)
+
+    base = dict(actor._get_weight_generator())
+    assert 'layers.0.attn.wq_a.weight' in base
+    assert 'layers.0.ffn.experts.3.w1.weight' in base
+    assert all('lora_' not in name for name in base)
+
+    peft_config = actor.get_peft_config_dict()
+    adapter = dict(actor._get_weight_generator(base_sync_done=True))
+    assert 'model.layers.0.self_attn.wq_a.lora_A.weight' in adapter
+    assert 'model.layers.0.mlp.experts.base_layer.lora_B.weight' in adapter
+    assert all('lora_' in name for name in adapter)
+    assert peft_config['twinkle_fused_expert_lora'] is True
+    assert 'wq_a' in peft_config['target_modules']
+    assert config.target_modules == ATTENTION_TARGETS
+
+    actor.save('step1', output_dir=str(tmp_path), save_rollout_adapter=True)
+    checkpoint = tmp_path / 'step1'
+    rollout = checkpoint / 'rollout_adapter'
+    torch.testing.assert_close(load_file(rollout / 'adapter_model.safetensors'), adapter, rtol=0, atol=0)
+    saved_config = json.loads((rollout / 'adapter_config.json').read_text())
+    assert saved_config['target_modules'] == peft_config['target_modules']
+    assert saved_config['twinkle_fused_expert_lora'] is True
+    assert json.loads((checkpoint / 'adapter_config.json').read_text())['target_modules'] == ATTENTION_TARGETS
 
 
 def test_base_weights_use_release_checkpoint_names():

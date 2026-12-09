@@ -8,7 +8,7 @@ Size each replica for inference, FSDP for training, and host RAM for offload.
 Four-node smoke test (16 NPUs per node), from the Ray head:
     RAY_ADDRESS=auto python cookbook/rl/grpo/deepseek_v4_ascend.py \
         --model-dir /shared/model --dataset-path /shared/train.jsonl \
-        --npus 64 --npus-per-node 16 --actor-ep 16 --tp 8 --rollout-dp 2 \
+        --npus 64 --npus-per-node 16 --actor-ep 32 --tp 8 --rollout-dp 2 \
         --prompts-per-step 32 --group-size 2 --max-new-tokens 64 --steps 2
 """
 import argparse
@@ -219,8 +219,6 @@ def main():
     with ExitStack() as resources:
         actor = build_actor(model_id, actor_mesh, template, args)
         resources.callback(actor.close)
-        # Restoring the adapter and optimizer must target the materialized FSDP/EP shards.
-        actor.materialize_model()
         progress = (actor.resume_from_checkpoint(str(args.resume), adapter_name='default') if args.resume else {})
         if colocate:
             actor.offload_to_cpu()

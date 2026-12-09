@@ -31,7 +31,7 @@ class WeightConverter(ABC):
     """
 
     @abstractmethod
-    def __init__(self, config, model_dir, *, checkpoint_layout=None):
+    def __init__(self, config, model_dir):
         """Build the converter for one actor and its base checkpoint."""
 
     @classmethod

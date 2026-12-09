@@ -14,7 +14,6 @@ def _manager(monkeypatch, *, shared=True, prefix="npu", fail=False):
     events = []
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.mode = "standalone"
-    manager._export_format = {}
     manager.rpc_timeout = None
     manager.backend = "hccl" if prefix == "npu" else "nccl"
     manager.backend_cls = NS(backend_name=manager.backend)
@@ -194,6 +193,7 @@ def test_warm_publishes_learned_lora_weights(monkeypatch):
         model=model,
         strategy=NS(unwrap_model=lambda module: module, params_for_read=lambda *_: nullcontext()),
         hf_config=NS(tie_word_embeddings=False),
+        _rollout_weight_converter=None,
         _get_default_group=lambda: "default",
     )
     manager, sub, _ = _manager(monkeypatch)

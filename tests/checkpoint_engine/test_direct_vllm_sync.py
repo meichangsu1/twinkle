@@ -26,7 +26,6 @@ def manager(devices=None, targets=None, failure=False):
 
     state = CheckpointEngineManager.__new__(CheckpointEngineManager)
     state.mode = 'colocate'
-    state._export_format = {}
     state.rpc_timeout = None
     state.channel = 'test'
     state._auth_key = 'authenticated'
@@ -313,7 +312,6 @@ def test_fixed_vllm_workers_receive_base_then_expert_adapter():
     state.model.empty_cache = lambda: None
     state.model.offload_to_cpu = lambda: None
     state.sampler.wake_up = lambda tags: None
-    state._export_format = {'weight_format': 'vllm', 'device_type': 'NPU'}
     state._peft_config = {'r': 8, 'twinkle_fused_expert_lora': True}
     for version in range(1, 4):
         assert state.sync_weights(merge_and_sync=False) is None
@@ -321,5 +319,4 @@ def test_fixed_vllm_workers_receive_base_then_expert_adapter():
         assert sum(label == 'send' for label, _, _ in events) == version
     sent = [kwargs for label, _, kwargs in events if label == 'send']
     assert [kw['base_sync_done'] for kw in sent] == [False, True, True]
-    assert all(kw['weight_format'] == 'vllm' for kw in sent)
     assert [kw['peft_config'] for kw in sent] == [None, state._peft_config, state._peft_config]

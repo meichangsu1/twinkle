@@ -607,7 +607,6 @@ def test_vllm_sync_sends_base_then_adapter_one_round_per_call():
     sampler = _Sampler()
     sampler.direct_weight_sync_metadata = lambda: []
     sampler.checkpoint_transfer_capabilities = lambda: dict(direct_stream=True, device_type='NPU')
-    model.get_peft_config_dict = lambda **fmt: {'r': 8}
     manager = CheckpointEngineManager(model, sampler, mode='naive')
     assert manager.sync_weights(False) is None
     assert [w[0][0] for w in sampler.loaded] == ['base']
@@ -621,16 +620,15 @@ def test_vllm_sync_sends_base_then_adapter_one_round_per_call():
     manager.sync_weights(False)
     assert manager.version() == 3
     assert [w[0][0] for w in sampler.loaded] == ['base', 'adapter', 'adapter']
-    assert all(c['weight_format'] == 'vllm' and c['device_type'] == 'NPU' for c in model.generator_calls)
+    assert model.peft_config_calls == 1
 
 
-def test_standalone_lora_publication_uses_receiver_format_and_restores_both_rounds(monkeypatch):
+def test_standalone_lora_publication_restores_both_rounds(monkeypatch):
     from types import SimpleNamespace
 
     model, sampler = _Model([]), _Sampler()
     sampler.direct_weight_sync_metadata = lambda: []
     sampler.checkpoint_transfer_capabilities = lambda: dict(direct_stream=True, device_type='NPU')
-    model.get_peft_config_dict = lambda **fmt: {'r': 8}
     rounds = []
     model.send_weights = lambda **kwargs: rounds.append(kwargs)
     model.prepare_checkpoint_engine = lambda *args: {}
@@ -651,4 +649,3 @@ def test_standalone_lora_publication_uses_receiver_format_and_restores_both_roun
     manager.sync_weights(False)
     assert manager.version() == 3
     assert [kw['base_sync_done'] for kw in rounds] == [False, True, False, True]
-    assert all(kw['weight_format'] == 'vllm' and kw['device_type'] == 'NPU' for kw in rounds)

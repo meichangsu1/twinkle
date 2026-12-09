@@ -102,15 +102,14 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
         return (not getattr(config, 'quantization_config', None)
                 and getattr(config, 'expert_dtype', None) not in ('fp4', 'fp8'))
 
-    def __init__(self, config, model_dir, *, checkpoint_layout=None):
+    def __init__(self, config, model_dir):
         from transformers.conversion_mapping import get_checkpoint_conversion_mapping
 
         mapping = get_checkpoint_conversion_mapping('deepseek_v4')
         if not mapping:
             raise RuntimeError('Transformers must provide the DeepSeek-V4 checkpoint conversion mapping.')
         self.context = SimpleNamespace(config=config, _weight_conversions=mapping)
-        self.layout = checkpoint_layout
-        self.origins = {} if self.layout is not None else _checkpoint_origin_names(model_dir, mapping)
+        self.origins = _checkpoint_origin_names(model_dir, mapping)
 
     def adapter_layouts(self, model):
         return {
@@ -144,7 +143,7 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
 
         for name, tensor in weights:
             key = name.removeprefix('model.')
-            origin = self.layout.origin_name(name) if self.layout else self.origins.get(key)
+            origin = self.origins.get(key)
             if key.endswith(('.mlp.experts.gate_up_proj', '.mlp.experts.down_proj')):
                 layer, projection = key.rsplit('.mlp.experts.', 1)
                 gate_up = projection == 'gate_up_proj'
@@ -153,14 +152,10 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
                 # FSDP has gathered [E, 2I, H] or [E, H, I]. Yield storage views so
                 # splitting experts needs no second layer-sized allocation on NPU.
                 shards = expert_shards(tensor) if expert_shards is not None else ((0, tensor),)
-                expert_keys = self.layout.expert_origin_names(name) if self.layout else None
                 for start, shard in shards:
                     for expert, matrix in enumerate(shard.unbind(0), start=start):
                         parts = zip(('w1', 'w3'), matrix.chunk(2, dim=0), strict=True) if gate_up else [('w2', matrix)]
-                        for part_index, (part, value) in enumerate(parts):
-                            if expert_keys:
-                                yield expert_keys[part_index][expert], value
-                                continue
+                        for part, value in parts:
                             suffix = f'experts.{expert}.{part}.weight'
                             yield self.origins.get(f'{layer}.mlp.{suffix}', f'{layer}.ffn.{suffix}'), value
             elif origin and origin.removeprefix('model.') != key:

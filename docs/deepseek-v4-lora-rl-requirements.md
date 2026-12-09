@@ -34,14 +34,14 @@
 
 **采样与 GRPO。** actor 与 rollout 使用同一 tokenizer、DSV4 对话模板和生成设置。采样返回 response token IDs、对应的旧策略 logprob 及终止信息，训练侧按同一 token 位置构造 mask，计算 reward、组内 advantage 和 GRPO loss。无论使用同卡 IPC 还是跨机同步，下一轮默认采样都必须激活刚发布的 adapter。
 
-**内存。** 全层 BF16 基模约 529 GiB。当前基线的 native FSDP EP 加载源会在切分前克隆完整 CPU state dict，原权重和快照重叠估算约 1,058 GiB，超过单机 800 GiB 预算。全层加载需要消除这一重叠，可采用按 checkpoint 分片或按张量物化本 rank 参数的方式。验收覆盖初始化、训练、权重同步、休眠唤醒和保存的实际峰值，并计入 pinned memory 与实际使用的共享内存。`/dev/shm` 和 Ray object store 的额度按部署配置与测量记录。
+**内存。** 全层 BF16 基模约 529 GiB。当前基线的 native FSDP EP 加载源会在切分前克隆完整 CPU state dict，原权重和快照重叠估算约 1,058 GiB，超过单机 800 GiB 预算。全层加载需要消除这一重叠，采用节点内 source rank 加载并复用 EP 快照的 CPU 存储。验收覆盖初始化、训练、权重同步、休眠唤醒和保存的实际峰值，并计入 pinned memory 与实际使用的共享内存。`/dev/shm` 和 Ray object store 的额度按部署配置与测量记录。
 
 ## 4. 部署方式
 
 | 方式 | 目标与配置 |
 |---|---|
 | **Colocate，同卡分时** | actor 与 rollout 共用 NPU，按采样、训练、同步的顺序分时运行，同物理设备之间直接 IPC。4 层可用 rollout TP8、PP1 验证。冻结 base 在只发 adapter 的迭代中须保持有效；若 sleep 策略丢弃了 base，须先恢复它。 |
-| **Standalone，2 台训练 + 2 台推理** | actor 使用 32 卡、EP16。推理侧每台由一个 sampler 管理 16 卡，优先评估 vLLM 内部 TP8 × DP2、EP16、PP1。两个内部 DP rank 共同参与专家并行，都要获得并激活同一 adapter 版本。actor 到 rollout 使用跨机传输。 |
+| **Standalone，2 台训练 + 2 台推理** | actor 使用 32 卡，EP 可选 16 或 32。推理侧每台由一个 sampler 管理 16 卡，优先评估 vLLM 内部 TP8 × DP2、EP16、PP1。两个内部 DP rank 共同参与专家并行，都要获得并激活同一 adapter 版本。actor 到 rollout 使用跨机传输。 |
 | **可选的 PP 布局** | TP8 × PP2 是另一种单实例跨 16 卡的布局。采用该方案时另验收各 PP 阶段的 KV cache 初始化、权重投递和加载确认。PP 不作为 4 层 LoRA 或 EP 方案的前置条件。 |
 
 ## 5. 验收标准

@@ -5,13 +5,13 @@
 
 ## 1. 结论与已确认的决策
 
-基线已经具备“首次发 base、之后只发 LoRA”的协议（`sync_weights(merge_and_sync=False)`），本方案不另起同步机制，只做三件事：把这条协议补严，把 DSV4 专用逻辑收拢到 converter 和布局模块，解决全层加载的主存重叠。`dsv4-colocate-rl` 分支跑通的是全参 colocate，只移植其中的通用修复。
+基线已经具备“首次发 base、之后只发 LoRA”的协议（`sync_weights(merge_and_sync=False)`），本方案不另起同步机制，只做三件事：把这条协议补严，把 DSV4 专用逻辑收拢到 converter，解决全层加载的主存重叠。`dsv4-colocate-rl` 分支跑通的是全参 colocate，只移植其中的通用修复。
 
 | 决策项 | 结论 |
 |---|---|
 | LoRA 训练范围 | 首版同时包含 attention 投影和 routed experts。 |
 | 全层部署优先级 | 先验收 colocate，再做 standalone 2+2。 |
-| 主存重叠 | 直接实现按张量流式物化，不走“先去克隆”的过渡方案。 |
+| 主存重叠 | 复用 `dsv4-mlora` 的节点内加载与 CPU 权重存储，分片完成后释放快照。 |
 | 全参训练路径 | 新分支只做 LoRA，全参专用逻辑留在旧分支。 |
 | 接收端命名确认 | 已按使用方提供的 vLLM 与 vLLM‑Ascend 源码完成调研。转换规则见 3.2，依据见附录 A。 |
 | 集群版本 | 远端使用 vLLM 0.28.x。按附录 A 的源码核对接口，实际 vLLM、Ascend 插件与 CANN 组合在集群验收时记录。 |
@@ -59,14 +59,14 @@ colocate 在每次同步前让 sampler 进入 level 1 睡眠，manager 在同步
 
 ### 3.2 模型专用 converter
 
-**格式选择。** manager 通过已有的 `direct_weight_sync_metadata` 接口识别 vLLM，从接收端的 `checkpoint_transfer_capabilities()` 读取设备类型。三条同步路径复用这两个导出参数。注册表键为 `(model_type, weight_format, device_type)`，查不到时使用默认布局。
+Transformers actor 在首次为 rollout 导出时按 `hf_config.model_type` 选择 converter，并缓存到当前 actor。未量化的 DSV4 使用 vLLM-Ascend 布局，其余配置沿用默认导出。colocate、standalone 和 naive 共用该入口。可选的 `rollout_adapter/` 使用同一 converter 生成张量和 PEFT 配置。训练 checkpoint 使用原生保存流程。
 
 **接口。**
 
 ```python
 class WeightConverter(ABC):
     def convert_base(self, weights, *, receiver_keys, expert_shards=None): ...
-    def convert_adapter(self, weights, *, receiver_keys): ...
+    def convert_adapter(self, weights, *, receiver_keys=None, expert_adapters=None): ...
     def convert_adapter_config(self, peft_config: dict) -> dict: ...
 ```
 
@@ -129,25 +129,11 @@ b_out = A.reshape(E, r, -1).permute(2, 1, 0).reshape(A.shape[-1], r * E)  # [真
 
 DSV4 的 2I 等于 H，gate_up 的方向从形状上看不出来：不修正时形状能对上，数值是错的。方向从包装层的 `_did_swap_in_out_features` 读取，不从形状推断。
 
-### 3.3 Checkpoint 布局模块与流式物化加载
+### 3.3 Actor 基座加载
 
-本地 transformers 5.24.1 中 DSV4 的转换表共 34 条：32 条纯重命名，2 条专家合并（`experts.*.w1/w3` 拼成 `gate_up_proj`，`experts.*.w2` 堆成 `down_proj`）。正向映射直接复用 HF 的表。
+每个训练节点的 source rank 用 Transformers 从同一份 BF16 checkpoint 加载完整基座，其余 rank 在 meta 上建模。开启 EP 后，source rank 用共享 CPU 存储的快照保留完整专家权重，本地专家参数先引用其中的切片。FSDP 包装后，source rank 向节点内各 rank 分发权重和对应的专家范围。分片完成后释放初始化快照。LoRA 的初始值由全局 rank 0 分发，保证不同节点使用同一份初值。
 
-**布局模块。** 由 safetensors 头和 HF 转换表构建“运行时参数名 → checkpoint 来源”的映射。来源有两种：单个 key，或按 expert 排列的 key 列表。加载时正向使用，converter 导出时反向使用，两个方向共用一份规则。
-
-**加载流程。**
-
-1. 所有 rank 在 meta 上建模并挂 adapter，没有持有完整模型的源 rank。
-2. 完成 EP 切分和 FSDP 分片规划。
-3. 每个 rank 按自己的分片范围，用 safetensors 的切片读取只读需要的行，直接构造本地分片。
-4. 专家参数只读本 rank 拥有的全局 expert 范围，逐个读取 `w1/w3/w2` 的对应行并拼成本地融合张量。
-5. dtype 取自 checkpoint 头。FP32 参数和整数路由表原样保留。
-
-**抽象。** `_broadcast_sharded_state_dict` 改为接受状态来源对象，有两个实现：现有的广播来源，新的 safetensors 分片来源。后者的启用条件：native FSDP、`memory_efficient_init`、safetensors 格式、转换表只含它支持的操作。不满足时回落到广播来源。
-
-**LoRA 初始值。** 由一个 rank 按 PEFT 规则生成，沿用现有的 adapter 广播路径分发。
-
-**前提。** 每个节点在相同路径下都有 checkpoint。
+导出到 vLLM 时，converter 从 safetensors 索引或文件头读取原始权重名，按全局 expert ID 拆出专家权重。
 
 ### 3.4 rollout 激活与确认
 
@@ -181,7 +167,7 @@ DSV4 的 2I 等于 H，gate_up 的方向从形状上看不出来：不修正时�
 | 场景 | 估算 |
 |---|---|
 | 单个 rollout 副本的 HBM | 8 卡共约 490 GiB，装不下 529 GiB。全层每个副本必须跨 16 卡（约 981 GiB）。 |
-| actor 加载（流式物化后） | 每个 rank 只持有本地分片，主存峰值与单个张量分片同量级。 |
+| actor 加载 | 每个训练节点的 source rank 持有约 529 GiB 基模。EP 快照复用 CPU 存储；加载转换、adapter 和临时缓冲的额外占用需在 800 GiB 限额下实测。 |
 | colocate，rollout 休眠 level 1 | rollout 权重约 529 GiB 在主存。 |
 | colocate，actor offload | 64 个 rank 的 FSDP 下，每节点约 132 GiB 在主存。 |
 | colocate，首次 base 发布 | 每节点 HBM 约 529 + 132 = 661 GiB，KV cache 在 actor offload 之后才唤醒。 |
@@ -206,7 +192,7 @@ DSV4 的 2I 等于 H，gate_up 的方向从形状上看不出来：不修正时�
 | 阶段 | 内容 | 对应验收 |
 |---|---|---|
 | 0 | 读 vLLM‑Ascend 与 vLLM 源码，确定 adapter 的模块命名和专家格式；记录各组件版本。**已完成**，见附录 A。 | 环境记录 |
-| 1 | 新分支；移植通用修复；向 actor 传递接收格式；direct 路径激活修复；布局模块与流式物化加载。 | 本地单测 |
+| 1 | 新分支；移植通用修复；向 actor 传递接收格式；direct 路径激活修复；节点内加载与 EP 快照存储复用。 | 本地单测 |
 | 2 | attention 与专家 adapter 的转换和 EP-aware 发布；cookbook；保存与恢复；4 层 colocate 闭环。 | 1、2、3、4（colocate） |
 | 3 | 全层 colocate 的资源测量与记录。 | 5 |
 | 4 | standalone 2+2：DP2 分发、HCCL 跨机，先 4 层后全层。 | 4（standalone）、5 |
@@ -217,8 +203,7 @@ DSV4 的 2I 等于 H，gate_up 的方向从形状上看不出来：不修正时�
 - direct 路径：LoRA 同步后默认请求被刷新；worker 确认不一致时不激活。
 - converter：base 规则；attention adapter 改名；白名单之外的目标报错。
 - 专家 adapter：EP 收集、方向修正和融合布局。按 vLLM 的切分方式还原每个专家的 ΔW，与 PEFT 的 `get_delta_weight` 比对；保存后用原生 PEFT 读回比对。
-- 布局模块：正向与反向映射互逆。
-- 流式物化：与 `from_pretrained` 路径逐参数比对 dtype 和比特，覆盖 EP 开关。
+- 核对 source rank 的 CPU 存储复用、分片后的参数值和快照释放，覆盖 EP 开关。
 - adapter 发布内容与保存内容一致（EP 下）。
 - 一次非零更新后：基模比特不变，A/B 变化，optimizer 状态只属于 adapter 参数。
 - 变长样本对齐工具。
@@ -232,7 +217,7 @@ DSV4 的 2I 等于 H，gate_up 的方向从形状上看不出来：不修正时�
 ```bash
 RAY_ADDRESS=auto python cookbook/rl/grpo/deepseek_v4_ascend.py \
     --model-dir /shared/DeepSeek-V4-Flash-4layers-bf16 --dataset-path /shared/train.jsonl \
-    --mode colocate --npus 64 --npus-per-node 16 --actor-ep 16 --tp 8 --rollout-dp 2 \
+    --mode colocate --npus 64 --npus-per-node 16 --actor-ep 32 --tp 8 --rollout-dp 2 \
     --prompts-per-step 32 --group-size 2 --max-new-tokens 64 --steps 2 \
     --save-rollout-adapter --output-dir /shared/dsv4-grpo
 ```
@@ -288,4 +273,4 @@ RAY_ADDRESS=auto python cookbook/rl/grpo/deepseek_v4_ascend.py \
 
 ### A.3 可参考的实现
 
-VeOmni 的 `checkpoint_tensor_converter.py` 与 3.3 的布局模块思路一致，可借鉴两点：`for_expert_range` 让每个 rank 只读本地专家并拼成融合张量；HF 的重命名表不可逆（`.norm.` 与 `.kv_norm.` 冲突），反向导出使用显式的反向规则表。
+VeOmni 的 `checkpoint_tensor_converter.py` 可用于对照专家顺序与反向导出名称，特别是 `.norm.` 与 `.kv_norm.` 的映射。
