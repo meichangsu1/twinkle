@@ -26,6 +26,7 @@ def manager(devices=None, targets=None, failure=False):
 
     state = CheckpointEngineManager.__new__(CheckpointEngineManager)
     state.mode = 'colocate'
+    state._export_format = {}
     state.rpc_timeout = None
     state.channel = 'test'
     state._auth_key = 'authenticated'
@@ -296,3 +297,29 @@ def test_warm_non_vllm_sub_falls_through():
     state.warm(state.sampler)
     assert not events
     assert nccl == ['activate', 'transfer', 'close']
+
+
+def test_fixed_vllm_workers_receive_base_then_expert_adapter():
+    from threading import Lock
+
+    target = {'device_uuid': 'gpu0', 'endpoint': 'old'}
+    state, events = manager(targets=[target])
+    state._sync_lock = Lock()
+    state.sync_backend = 'full'
+    state._version = 0
+    state._merge_and_sync = True
+    state.sleep_level = 1
+    state.offload_kwargs = {}
+    state.model.empty_cache = lambda: None
+    state.model.offload_to_cpu = lambda: None
+    state.sampler.wake_up = lambda tags: None
+    state._export_format = {'weight_format': 'vllm', 'device_type': 'NPU'}
+    state._peft_config = {'r': 8, 'twinkle_fused_expert_lora': True}
+    for version in range(1, 4):
+        assert state.sync_weights(merge_and_sync=False) is None
+        assert state.version() == version
+        assert sum(label == 'send' for label, _, _ in events) == version
+    sent = [kwargs for label, _, kwargs in events if label == 'send']
+    assert [kw['base_sync_done'] for kw in sent] == [False, True, True]
+    assert all(kw['weight_format'] == 'vllm' for kw in sent)
+    assert [kw['peft_config'] for kw in sent] == [None, state._peft_config, state._peft_config]

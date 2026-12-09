@@ -8,7 +8,13 @@ from torch.distributed.device_mesh import DeviceMesh as TorchDeviceMesh
 from torch.distributed.fsdp import FSDPModule, fully_shard
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Set
 
-from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
+from twinkle.model.state_dict_utils import (
+    MODULES_TO_SAVE_SEGMENT,
+    collect_local_state,
+    is_lora_state_key,
+    key_belongs_to_adapter,
+)
+from twinkle.model.transformers.checkpoint_layout import ExpertSource, TensorSource
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
 from twinkle.utils.framework import Torch
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
@@ -56,6 +62,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         self._rank0_pre_ep_full_state_dict = None
         self._adapter_full_state_dict = None
         self._pre_ep_state_captured = False
+        self._streaming_checkpoint_layout = None
 
     def pretrained_load_context(self):
         # Native FSDP loads pretrained weights via rank0 broadcast during wrap_model(); avoid
@@ -73,10 +80,22 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         rank, _, source_rank, _ = _get_local_rank_info()
         return rank == source_rank
 
+    def set_streaming_checkpoint_layout(self, layout) -> None:
+        self._streaming_checkpoint_layout = layout
+
+    def use_streaming_checkpoint_load(self) -> bool:
+        """Materialize shards by reading the safetensors checkpoint on every rank (no full model)."""
+        return self._streaming_checkpoint_layout is not None and self.use_rank0_pretrained_broadcast()
+
     def capture_pre_ep_state_if_needed(self, model, *, enable_ep: bool) -> None:
         if self._pre_ep_state_captured:
             return
         if not (enable_ep and self.use_rank0_pretrained_broadcast()):
+            return
+        if self.use_streaming_checkpoint_load():
+            # Expert rows are re-read from the checkpoint at materialization; cloning the
+            # full pre-EP state dict would double host memory for nothing.
+            self._pre_ep_state_captured = True
             return
         is_source_rank = self.is_pretrained_loading_source()
         self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
@@ -131,6 +150,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     _unbind_optimizer_params(optimizer)
 
             use_meta = self.use_rank0_pretrained_broadcast()
+            streaming_checkpoint = use_meta and self.use_streaming_checkpoint_load()
 
             original_sd = None
             saved_buffers = None
@@ -138,18 +158,29 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             adapter_full_sd = {}
             if use_meta:
                 is_source_rank = self.is_pretrained_loading_source()
-                if ep_enabled and self._rank0_pre_ep_full_state_dict is not None:
-                    original_sd = self._rank0_pre_ep_full_state_dict if is_source_rank else {}
-                else:
-                    original_sd = model.state_dict() if is_source_rank else {}
-                adapter_source_sd = _collect_adapter_source_state(model.state_dict())
                 adapter_full_sd = (
                     self._adapter_full_state_dict if is_source_rank and self._adapter_full_state_dict else {})
-                saved_buffers = _get_non_persistent_buffers(model) if is_source_rank else {}
-                if is_source_rank:
-                    model = model.to(torch.device('meta'))
-                    if hasattr(model, 'tie_weights'):
-                        model.tie_weights()
+                if streaming_checkpoint:
+                    # Every rank built the model on meta, so no full state dict exists anywhere;
+                    # the checkpoint shard source reads each rank's rows from disk instead.
+                    original_sd = {}
+                    if dist.get_rank() == 0:
+                        # PEFT's attach-time init ran on meta tensors and produced no values;
+                        # regenerate them here for the adapter broadcast path to distribute.
+                        _materialize_meta_adapter_parameters(model, adapter_full_sd=adapter_full_sd)
+                    adapter_source_sd = _collect_adapter_source_state(model.state_dict())
+                    saved_buffers = _get_non_persistent_buffers(model) if is_source_rank else {}
+                else:
+                    if ep_enabled and self._rank0_pre_ep_full_state_dict is not None:
+                        original_sd = self._rank0_pre_ep_full_state_dict if is_source_rank else {}
+                    else:
+                        original_sd = model.state_dict() if is_source_rank else {}
+                    adapter_source_sd = _collect_adapter_source_state(model.state_dict())
+                    saved_buffers = _get_non_persistent_buffers(model) if is_source_rank else {}
+                    if is_source_rank:
+                        model = model.to(torch.device('meta'))
+                        if hasattr(model, 'tie_weights'):
+                            model.tie_weights()
 
             if ep_enabled:
                 _ensure_moe_patched_if_needed(model, self.ep_fsdp_device_mesh)
@@ -204,6 +235,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
+                        if (dist.get_backend(ep_fsdp_mesh_1d.get_group()) in ('gloo', 'hccl')
+                                and hasattr(experts_mod, 'set_force_sum_reduction_for_comms')):
+                            # EP uses a divisor larger than the FSDP group. Preserve that divisor
+                            # while avoiding the NCCL-specific PREMUL_SUM collective.
+                            experts_mod.set_force_sum_reduction_for_comms(True)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 fully_shard(
@@ -227,9 +263,13 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 device_type = self.device_mesh.device_type or 'cuda'
                 expert_shard_specs = _collect_ep_expert_shard_specs(model) if ep_enabled else {}
                 rank_to_ep_rank = _build_rank_to_ep_rank(self.ep_fsdp_device_mesh) if ep_enabled else {}
+                if streaming_checkpoint:
+                    state_source = _CheckpointShardSource(self._streaming_checkpoint_layout)
+                else:
+                    state_source = _BroadcastStateSource(original_sd or {})
                 _broadcast_sharded_state_dict(
                     model,
-                    original_sd or {},
+                    state_source,
                     device_type=device_type,
                     expert_shard_specs=expert_shard_specs,
                     rank_to_ep_rank=rank_to_ep_rank,
@@ -250,7 +290,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             local_device = torch.device(Platform.get_local_device())
             for path in self.fsdp_config.get('ignored_modules') or ():
                 tower = model.get_submodule(path)
-                if use_meta:
+                if use_meta and not streaming_checkpoint:
                     tower_sd = {
                         k[len(path) + 1:]: v
                         for k, v in (original_sd or {}).items() if k.startswith(path + '.')
@@ -298,14 +338,30 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 torch.save(optim_state, output_path)
             return
 
-        from torch.distributed.checkpoint.state_dict import get_optimizer_state_dict
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
 
-        optim_state = get_optimizer_state_dict(
-            model,
-            optimizer,
-            options=self._prepare_optimizer_state_dict_options(for_load=False),
-        )
-        if Platform.is_master():
+        # An EP-local expert parameter has an FSDP mesh but no DTensor placement for EP.
+        # DCP's rank-zero full state alone therefore only contains the first EP rank's moments.
+        ep_mesh = getattr(self, 'ep_fsdp_device_mesh', None)
+        expert_adapter = ep_mesh is not None and any(
+            is_lora_state_key(name) for name in _detect_ep_expert_names(self.unwrap_model(model)))
+        options = StateDictOptions() if expert_adapter else self._prepare_optimizer_state_dict_options(for_load=False)
+        optim_state = get_optimizer_state_dict(model, optimizer, options=options)
+        writer = Platform.is_master()
+        if expert_adapter:
+            ep_rank = ep_mesh['ep'].get_local_rank()
+            writer = ep_mesh['ep_fsdp'].get_local_rank() == 0
+            for slots in optim_state['state'].values():
+                for name, value in slots.items():
+                    if isinstance(value, torch.Tensor):
+                        value = torch_util.to_local_tensor(value)
+                        slots[name] = value.cpu() if writer else None
+            if writer:
+                optim_state['twinkle_ep_rank'] = ep_rank
+                optim_state['twinkle_ep_size'] = ep_mesh['ep'].size()
+                if ep_rank:
+                    output_path = f'{output_path}.ep{ep_rank}'
+        if writer:
             # DCP requires an entry for every optimizer parameter; Adam leaves unused parameters uninitialized.
             for group in optim_state['param_groups']:
                 for name in group['params']:
@@ -332,25 +388,37 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
 
-        optim_state = {}
-        empty_states = set()
-        if Platform.is_master():
-            optim_state = torch.load(input_path, map_location='cpu', weights_only=True)
+        options = self._prepare_optimizer_state_dict_options(for_load=True)
+        master = Platform.is_master()
+        optim_state = torch.load(input_path, map_location='cpu', weights_only=True) if master else {}
+        if master:
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
-            if param_state_transform is not None:
-                transform_optimizer_state_tensors(optim_state, param_state_transform)
-            # The save side writes an empty snapshot for every uninitialized Adam slot; collect
-            # them here so the load side can keep those slots lazy.
-            empty_states = {name for name, value in optim_state['state'].items() if not value}
+        metadata = [optim_state.get('twinkle_ep_size'),
+                    {name for name, slots in optim_state.get('state', {}).items() if not slots}]
         if dist.is_initialized():
-            payload = [empty_states]
-            dist.broadcast_object_list(payload, src=0)
-            empty_states = payload[0]
+            dist.broadcast_object_list(metadata, src=0)
+        saved_ep_size, empty_states = metadata
+        if saved_ep_size is not None:
+            ep_mesh = self.ep_fsdp_device_mesh
+            if ep_mesh is None or ep_mesh['ep'].size() != saved_ep_size:
+                raise ValueError(f'This optimizer checkpoint requires actor EP size {saved_ep_size}.')
+            ep_rank = ep_mesh['ep'].get_local_rank()
+            if not master:
+                # Several FSDP ranks on the same node can share the mapped CPU pages.
+                rank_path = f'{input_path}.ep{ep_rank}' if ep_rank else input_path
+                optim_state = torch.load(rank_path, map_location='cpu', weights_only=True, mmap=True)
+                remap_optimizer_state_names(optim_state, param_name_mapping or {})
+            if optim_state.pop('twinkle_ep_size') != saved_ep_size or optim_state.pop('twinkle_ep_rank') != ep_rank:
+                raise ValueError(f'Wrong expert optimizer shard for EP rank {ep_rank}.')
+            empty_states = {name for name, slots in optim_state['state'].items() if not slots}
+            options.broadcast_from_rank0 = False
+        if optim_state and param_state_transform is not None:
+            transform_optimizer_state_tensors(optim_state, param_state_transform)
         set_optimizer_state_dict(
             model,
             optimizer,
             optim_state,
-            options=self._prepare_optimizer_state_dict_options(for_load=True),
+            options=options,
         )
         # DCP initializes every Adam slot before loading; explicitly empty snapshots remain lazy.
         parameters = dict(model.named_parameters())
@@ -443,12 +511,38 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         return ep_fsdp_mesh['ep'].get_group(), ep_fsdp_mesh['ep'].size()
 
     @staticmethod
-    def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size):
-        """All-gather one EP-sharded expert tensor back to the full expert dim-0."""
+    def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size, local_experts=None):
+        """All-gather one EP-sharded expert tensor back to the full expert set.
+
+        ``local_experts`` is given for a PEFT ``ParamWrapper`` ``lora_B`` (see
+        :func:`_rank_major_lora_b_experts`): its columns are regrouped by expert before the
+        ranks are concatenated, so the result is the layout PEFT uses without EP.
+        """
         tensor = tensor.contiguous().to(Platform.get_local_device())
+        if local_experts:
+            tensor = tensor.reshape(tensor.size(0), -1, local_experts)
         gathered = [torch.empty_like(tensor) for _ in range(ep_world_size)]
         dist.all_gather(gathered, tensor, group=ep_group)
+        if local_experts:
+            return torch.cat(gathered, dim=2).flatten(1).cpu()
         return torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name)).cpu()
+
+    def iter_ep_expert_shards(self, tensor, dim=0):
+        """Visit contiguous expert ranges in global order without gathering all experts on one device.
+
+        Yields ``(first global expert, shard)``. Every rank of the EP group must iterate: each
+        step is a broadcast from the rank that owns the range.
+        """
+        ep_group, size = self._ep_gather_context()
+        if size == 1:
+            yield 0, tensor
+            return
+        local = tensor.to(Platform.get_local_device()).contiguous()
+        ep_rank = dist.get_rank(ep_group)
+        for owner in range(size):
+            shard = local if owner == ep_rank else torch.empty_like(local)
+            dist.broadcast(shard, src=dist.get_global_rank(ep_group, owner), group=ep_group)
+            yield owner * local.size(dim), shard
 
     def get_full_state_dict(self, model) -> dict:
         """Collect full state dict (with persistent buffers), EP-aware for expert parameters.
@@ -461,11 +555,13 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
+        rank_major = _rank_major_lora_b_experts(unwrapped) if ep_expert_names else {}
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
-                state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size)
+                state_dict[name] = self._gather_ep_state_tensor(
+                    name, local_full, ep_group, ep_world_size, rank_major.get(name))
             else:
                 state_dict[name] = local_full.cpu()
 
@@ -501,14 +597,18 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
+        rank_major = _rank_major_lora_b_experts(unwrapped) if ep_expert_names else {}
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
             if not key_belongs_to_adapter(name, adapter_name):
                 continue
 
+            if hasattr(tensor, 'device_mesh') and tensor.device.type != tensor.device_mesh.device_type:
+                tensor = tensor.to(Platform.get_local_device())
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
-                state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size)
+                state_dict[name] = self._gather_ep_state_tensor(
+                    name, local_full, ep_group, ep_world_size, rank_major.get(name))
             else:
                 state_dict[name] = local_full.cpu()
 
@@ -531,13 +631,50 @@ def _detect_ep_expert_names(model: nn.Module) -> Set[str]:
 
 
 def _ep_expert_state_dict_gather_dim(name: str) -> int:
-    # PEFT ParamWrapper flattens expert LoRA tensors (A: [r*num_experts, in], B: [out, r*num_experts]),
-    # so EP owns a contiguous expert block on dim 0 for A / dim 1 for B; no EP all-reduce in forward.
+    # PEFT ParamWrapper flattens expert LoRA tensors (A: [r*num_experts, in], B: [out, r*num_experts]).
+    # A keeps each expert's rows together, so EP owns a contiguous block on dim 0. B is handled by
+    # _rank_major_lora_b_experts; dim 1 only remains for a lora_B that is not a ParamWrapper's.
     if '_twinkle_lora_' in name:
         return 0
     if 'lora_B' in name:
         return 1
     return 0
+
+
+def _rank_major_lora_b_experts(model: nn.Module) -> Dict[str, int]:
+    """{state key: EP-local expert count} for every PEFT ``ParamWrapper`` ``lora_B`` on EP experts.
+
+    ``ParamWrapper`` reads ``lora_B`` as ``[out, r, E]``: column ``j * E + e`` holds rank ``j`` of
+    expert ``e``. An EP rank's columns are therefore not a contiguous block of the full tensor;
+    gathering and splitting go through the ``[out, r, E]`` view and act on the expert axis.
+    """
+    names = {}
+    for fqn, module in model.named_modules():
+        if not getattr(module, '_ep_patched', False):
+            continue
+        experts = getattr(module, 'experts', None)
+        if experts is None:
+            continue
+        experts_prefix = f'{fqn}.experts.' if fqn else 'experts.'
+        for wrapper_name, wrapper in experts.named_modules():
+            # ParamWrapper is the only PEFT LoRA layer that names the parameter it adapts.
+            if not hasattr(wrapper, 'parameter_name') or not hasattr(wrapper, 'lora_B'):
+                continue
+            wrapper_prefix = f'{wrapper_name}.lora_B.' if wrapper_name else 'lora_B.'
+            for pname, _ in experts.named_parameters():
+                if pname.startswith(wrapper_prefix):
+                    names[experts_prefix + pname] = int(module._ep_experts_per_rank)
+    return names
+
+
+def _narrow_ep_expert_tensor(value: torch.Tensor, shard_dim: int, ep_rank: int, ep_world_size: int,
+                             local_experts: Optional[int] = None) -> torch.Tensor:
+    """One EP rank's part of a full expert tensor; ``local_experts`` marks a rank-major ``lora_B``."""
+    if local_experts:
+        columns = value.reshape(value.size(0), -1, local_experts * ep_world_size)
+        return columns.narrow(2, ep_rank * local_experts, local_experts).flatten(1).contiguous()
+    chunk = value.size(shard_dim) // ep_world_size
+    return value.narrow(shard_dim, ep_rank * chunk, chunk).contiguous()
 
 
 def _effective_mp_dtypes(mixed_precision: str,
@@ -963,9 +1100,8 @@ def _split_for_ep_pre_distribute(model, model_key: str, value: torch.Tensor, ep_
 
     if not matched:
         return value
-    shard_dim = _ep_expert_state_dict_gather_dim(model_key)
-    chunk = value.size(shard_dim) // ep_world_size
-    return value.narrow(shard_dim, ep_rank * chunk, chunk).contiguous()
+    return _narrow_ep_expert_tensor(value, _ep_expert_state_dict_gather_dim(model_key), ep_rank, ep_world_size,
+                                    _rank_major_lora_b_experts(model).get(model_key))
 
 
 def _has_param_wrapper_without_base_weight(model) -> bool:
@@ -992,6 +1128,7 @@ def _load_peft_weights_for_native_fsdp2(model, adapter_weights: Mapping[str, tor
     ep_rank = ep_fsdp_mesh['ep'].get_local_rank() if ep_world_size > 1 else 0
 
     model_sd = model.state_dict()
+    before_sharding = not any(isinstance(tensor, DTensor) for tensor in model_sd.values())
     converted_weights = {}
     direct_weights = {}
     full_adapter_source = {}
@@ -1001,7 +1138,8 @@ def _load_peft_weights_for_native_fsdp2(model, adapter_weights: Mapping[str, tor
             model_key = model_key.replace('.weight', f'.{adapter_name}.weight')
         if model_key in model_sd:
             param = model_sd[model_key]
-            full_adapter_source[model_key] = value.detach().cpu().clone()
+            if before_sharding:
+                full_adapter_source[model_key] = value.detach().cpu().clone()
             value = _split_for_ep_pre_distribute(model, model_key, value, ep_world_size, ep_rank)
             if isinstance(param, DTensor) and not isinstance(value, DTensor):
                 value = distribute_tensor(value.to(param.device), param.device_mesh, param.placements)
@@ -1018,43 +1156,261 @@ def _load_peft_weights_for_native_fsdp2(model, adapter_weights: Mapping[str, tor
         set_peft_model_state_dict(model, converted_weights, adapter_name=adapter_name)
 
 
+class _BroadcastStateSource:
+    """The node-local source rank holds every full tensor; shards are cut after broadcast."""
+
+    streams_from_checkpoint = False
+
+    def __init__(self, full_sd: Dict[str, torch.Tensor]):
+        self._full_sd = full_sd
+
+    def rank0_metadata(self, param_names):
+        source_keys, source_metadata = {}, {}
+        for param_name in param_names:
+            source_key = _resolve_full_state_source_key(param_name, self._full_sd)
+            source_tensor = self._full_sd[source_key]
+            if hasattr(source_tensor, 'shape') and hasattr(source_tensor, 'dtype'):
+                source_metadata[param_name] = (tuple(source_tensor.shape), source_tensor.dtype)
+                source_keys[param_name] = source_key
+        return source_keys, source_metadata
+
+    def full_tensor(self, param_name, source_key, *, source_shape, source_dtype, device_type, keep_on_cpu):
+        from torch.distributed.tensor import DTensor
+
+        if source_key not in self._full_sd:
+            raise KeyError(
+                f"Parameter '{param_name}' found in sharded model state dict but missing from full state dict.")
+        full_tensor = self._full_sd[source_key].detach()
+        if isinstance(full_tensor, DTensor):
+            full_tensor = full_tensor.to_local()
+        # EP expert params: keep on CPU to avoid OOM; chunks move lazily in _scatter_ep_expert_tensor.
+        if not keep_on_cpu:
+            full_tensor = full_tensor.to(device_type)
+        if tuple(full_tensor.shape) != tuple(source_shape) or full_tensor.dtype != source_dtype:
+            raise RuntimeError(f"Source metadata mismatch for '{param_name}': "
+                               f'actual shape={tuple(full_tensor.shape)} dtype={full_tensor.dtype}, '
+                               f'expected shape={source_shape} dtype={source_dtype}.')
+        return full_tensor
+
+
+class _CheckpointShardSource:
+    """Every rank reads only its own shard from the safetensors checkpoint.
+
+    Precondition: every node has the checkpoint at the same path. dtype comes from the
+    checkpoint header (FP32 parameters and integer routing tables stay as stored);
+    nothing is cast.
+    """
+
+    streams_from_checkpoint = True
+
+    def __init__(self, layout):
+        self._layout = layout
+
+    def rank0_metadata(self, param_names):
+        source_keys, source_metadata = {}, {}
+        for param_name in param_names:
+            source_key = self._resolve_key(param_name)
+            source = self._layout.sources[source_key]
+            source_keys[param_name] = source_key
+            source_metadata[param_name] = (tuple(source.shape), source.dtype)
+        return source_keys, source_metadata
+
+    def _resolve_key(self, param_name: str) -> str:
+        try:
+            return _resolve_full_state_source_key(param_name, self._layout.sources)
+        except KeyError:
+            stripped = _strip_modules_to_save_segment(param_name)
+            if stripped != param_name:
+                # modules_to_save params are full copies of the base module's weights.
+                return _resolve_full_state_source_key(stripped, self._layout.sources)
+            raise
+
+    def read_local_shard(self, param_name, sharded_param, *, source_shape, source_dtype, device_type, expert_spec,
+                         ep_rank):
+        """Read this rank's FSDP rows / EP expert range from the checkpoint, nothing else."""
+        from torch.distributed.tensor import DTensor, Shard
+        from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+        source_key = self._resolve_key(param_name)
+        source = self._layout.sources[source_key]
+        if isinstance(sharded_param, DTensor):
+            mesh = sharded_param.device_mesh
+            placements = sharded_param.placements
+            shard_dims = [placement.dim for placement in placements if isinstance(placement, Shard)]
+            if len(shard_dims) > 1:
+                raise NotImplementedError(
+                    f'Checkpoint shard loading does not support multiple Shard placements: {placements}.')
+            global_shape = tuple(sharded_param.shape)
+            local_shape, global_offset = compute_local_shape_and_global_offset(global_shape, mesh, placements)
+        else:
+            mesh = placements = None
+            shard_dims = []
+            global_shape = tuple(sharded_param.shape)
+            local_shape, global_offset = global_shape, (0, ) * len(global_shape)
+
+        if expert_spec is not None:
+            if not isinstance(source, ExpertSource):
+                raise RuntimeError(f"EP expert parameter '{param_name}' must come from an expert source, "
+                                   f'got {type(source).__name__}.')
+            experts_per_rank = expert_spec['experts_per_rank']
+            experts = range(ep_rank * experts_per_rank, (ep_rank + 1) * experts_per_rank)
+            rows = None
+            if shard_dims:
+                if shard_dims[0] != 1:
+                    raise NotImplementedError('Checkpoint shard loading supports only Shard(1) on EP-local '
+                                              f'expert tensors, got {shard_dims}.')
+                rows = slice(global_offset[1], global_offset[1] + local_shape[1])
+            local_tensor = self._layout.read(source_key, rows=rows, experts=experts)
+        elif isinstance(source, ExpertSource):
+            # No EP: the fused expert dim 0 is sharded by FSDP like any other row dim.
+            experts = None
+            if shard_dims:
+                if shard_dims[0] != 0:
+                    raise NotImplementedError('Checkpoint shard loading supports only Shard(0) on fused '
+                                              f'expert tensors, got {shard_dims}.')
+                experts = range(global_offset[0], global_offset[0] + local_shape[0])
+            local_tensor = self._layout.read(source_key, experts=experts)
+        else:
+            if not isinstance(source, TensorSource):
+                raise RuntimeError(f"Parameter '{param_name}' resolves to a fused expert source; only EP expert "
+                                   'parameters can load from one.')
+            if tuple(source.shape) == global_shape:
+                rows = None
+                if shard_dims:
+                    if shard_dims[0] != 0:
+                        raise NotImplementedError('Checkpoint shard loading supports only Shard(0) on FSDP '
+                                                  f'tensors, got {shard_dims}.')
+                    rows = slice(global_offset[0], global_offset[0] + local_shape[0])
+                local_tensor = self._layout.read(source_key, rows=rows)
+            else:
+                local_tensor = self._read_resized_rows(source_key, source, global_shape, local_shape,
+                                                       global_offset, shard_dims)
+
+        if tuple(local_tensor.shape) != tuple(local_shape):
+            raise RuntimeError(f"Checkpoint shard shape mismatch for '{param_name}': "
+                               f'read {tuple(local_tensor.shape)}, expected local shard {tuple(local_shape)}.')
+        local_tensor = local_tensor.contiguous().to(device_type)
+        if mesh is None:
+            return local_tensor
+        return DTensor.from_local(
+            local_tensor,
+            device_mesh=mesh,
+            placements=placements,
+            run_check=False,
+            shape=global_shape,
+            stride=sharded_param.stride(),
+        )
+
+    def _read_resized_rows(self, source_key, source, global_shape, local_shape, global_offset, shard_dims):
+        # A widened input embedding (vocab resize after construction) has more runtime rows
+        # than the checkpoint; the extra rows take the mean of the checkpoint rows, matching
+        # _ensure_input_embedding_vocab / resize_token_embeddings.
+        if (len(source.shape) != len(global_shape) or tuple(source.shape[1:]) != global_shape[1:]
+                or source.shape[0] >= global_shape[0]):
+            raise RuntimeError(f"Checkpoint source shape {tuple(source.shape)} for '{source_key}' does not "
+                               f'match the runtime shape {global_shape}.')
+        full = self._layout.read(source_key)
+        pad = global_shape[0] - source.shape[0]
+        mean_rows = full.mean(dim=0, keepdim=True).expand(pad, *source.shape[1:])
+        padded = torch.cat([full, mean_rows], dim=0)
+        if not shard_dims:
+            return padded
+        if shard_dims[0] != 0:
+            raise NotImplementedError(f'Checkpoint shard loading supports only Shard(0) on FSDP tensors, '
+                                      f'got {shard_dims}.')
+        return padded[global_offset[0]:global_offset[0] + local_shape[0]]
+
+
+def _strip_modules_to_save_segment(name: str) -> str:
+    """'...modules_to_save.<adapter>.rest' -> '...rest' (adapter copies resolve to base weights)."""
+    if MODULES_TO_SAVE_SEGMENT not in name:
+        return name
+    prefix, _, rest = name.partition(MODULES_TO_SAVE_SEGMENT)
+    _, _, tail = rest.partition('.')
+    return f'{prefix}.{tail}' if tail else prefix
+
+
+def _materialize_meta_adapter_parameters(model, *, adapter_full_sd=None) -> None:
+    """Give meta LoRA parameters their PEFT initial values on this rank.
+
+    With the checkpoint shard source every rank builds the model on meta, so PEFT's
+    attach-time initialization ran on meta tensors and produced no values. Re-run it
+    here so the adapter broadcast path has real tensors to distribute. Values are
+    generated in FP32 (as at attach time) and cast back to the adapter's dtype.
+    """
+    peft_configs = getattr(model, 'peft_config', None) or {}
+    adapter_full_sd = adapter_full_sd or {}
+    for module in model.modules():
+        lora_a = getattr(module, 'lora_A', None)
+        if lora_a is None or not hasattr(lora_a, 'keys'):
+            continue
+        adapter_names = set(lora_a.keys()) | set(getattr(module, 'lora_embedding_A', {}).keys())
+        for adapter_name in adapter_names:
+            entries = []
+            for container_name in ('lora_A', 'lora_B', 'lora_embedding_A', 'lora_embedding_B'):
+                container = getattr(module, container_name, None)
+                if container is None or adapter_name not in container:
+                    continue
+                entry = container[adapter_name]
+                original_dtypes = {name: param.dtype for name, param in entry.named_parameters(recurse=True)
+                                   if param.is_meta}
+                if original_dtypes:
+                    entries.append((entry, original_dtypes))
+            if not entries:
+                continue
+            # set_data is rejected for meta tensors, so materialize via to_empty first.
+            for entry, _ in entries:
+                entry.to_empty(device='cpu')
+                for _, param in entry.named_parameters(recurse=True):
+                    param.data = param.data.to(torch.float32)
+            init = getattr(peft_configs.get(adapter_name), 'init_lora_weights', True)
+            if init is True or (isinstance(init, str) and init.lower() == 'gaussian'):
+                module.reset_lora_parameters(adapter_name, init)
+            elif not adapter_full_sd:
+                raise RuntimeError(
+                    f'LoRA init mode {init!r} needs materialized base weights, which the checkpoint '
+                    'shard load never holds; use init_lora_weights=True or load a trained adapter.')
+            for entry, original_dtypes in entries:
+                for name, param in entry.named_parameters(recurse=True):
+                    target_dtype = original_dtypes.get(name)
+                    if target_dtype is not None and param.dtype != target_dtype:
+                        param.data = param.data.to(target_dtype)
+
 def _broadcast_sharded_state_dict(
     model: nn.Module,
-    full_sd: dict,
+    state_source,
     device_type: str = 'cuda',
     expert_shard_specs: Optional[Dict[str, Dict[str, int]]] = None,
     rank_to_ep_rank: Optional[Dict[int, int]] = None,
     adapter_source_sd: Optional[Dict[str, torch.Tensor]] = None,
     adapter_full_sd: Optional[Dict[str, torch.Tensor]] = None,
 ) -> None:
-    """Broadcast rank0 full state dict and materialize local FSDP2/EP shards."""
+    """Materialize local FSDP2/EP shards from a state source (broadcast or checkpoint shards)."""
     from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 
     meta_sharded_sd = model.state_dict()
     sharded_sd = {}
     rank, _, local_source_rank, local_ranks = _get_local_rank_info()
     is_rank0 = (rank == 0)
+    if state_source.streams_from_checkpoint:
+        # Only adapters use this fanout. Pick one initializer across nodes, including
+        # when identically placed EP shards belong to different physical hosts.
+        local_source_rank, local_ranks = 0, list(range(dist.get_world_size()))
     is_source_rank = rank == local_source_rank
     use_local_broadcast = Platform.device_backend() != 'hccl'
-    local_group = dist.new_group(ranks=local_ranks) if use_local_broadcast else None
+    local_group = (dist.new_group(ranks=local_ranks) if use_local_broadcast and not state_source.streams_from_checkpoint
+                   else None)
     expert_shard_specs = expert_shard_specs or {}
     rank_to_ep_rank = rank_to_ep_rank or {}
     adapter_source_sd = adapter_source_sd or {}
     adapter_full_sd = adapter_full_sd or {}
+    rank_major_lora_b = _rank_major_lora_b_experts(model) if expert_shard_specs else {}
     source_metadata = None
     source_keys = None
     adapter_metadata = None
     if is_rank0:
-        source_metadata = {}
-        source_keys = {}
-        for param_name in meta_sharded_sd:
-            if is_lora_state_key(param_name):
-                continue
-            source_key = _resolve_full_state_source_key(param_name, full_sd)
-            source_tensor = full_sd[source_key]
-            if hasattr(source_tensor, 'shape') and hasattr(source_tensor, 'dtype'):
-                source_metadata[param_name] = (tuple(source_tensor.shape), source_tensor.dtype)
-                source_keys[param_name] = source_key
+        source_keys, source_metadata = state_source.rank0_metadata(
+            [name for name in meta_sharded_sd if not is_lora_state_key(name)])
         adapter_metadata = _collect_state_metadata({**adapter_source_sd, **adapter_full_sd})
     metadata_holder = [source_metadata, source_keys, adapter_metadata]
     dist.broadcast_object_list(metadata_holder, src=0)
@@ -1121,6 +1477,7 @@ def _broadcast_sharded_state_dict(
             local_tensor,
             shard_dim=shard_dim,
             shard_size=local_dim,
+            local_experts=rank_major_lora_b.get(param_name),
         )
         return local_tensor
 
@@ -1159,16 +1516,18 @@ def _broadcast_sharded_state_dict(
         )
         return local_tensor
 
-    def _scatter_ep_tensor_from_source(full_tensor, local_tensor, *, shard_dim: int, shard_size: int):
+    def _scatter_ep_tensor_from_source(full_tensor, local_tensor, *, shard_dim: int, shard_size: int,
+                                       local_experts: Optional[int] = None):
         if is_source_rank:
             if full_tensor is None:
                 raise RuntimeError(f'Local source rank {local_source_rank} does not have full state_dict tensor.')
+            ep_world_size = full_tensor.size(shard_dim) // shard_size
             for target_rank in local_ranks:
                 if target_rank not in rank_to_ep_rank:
                     raise RuntimeError(f'Missing EP rank mapping for global rank {target_rank}.')
                 ep_rank = rank_to_ep_rank[target_rank]
-                start = ep_rank * shard_size
-                chunk = full_tensor.narrow(shard_dim, start, shard_size).contiguous().to(device_type)
+                chunk = _narrow_ep_expert_tensor(
+                    full_tensor, shard_dim, ep_rank, ep_world_size, local_experts).to(device_type)
                 if target_rank == rank:
                     local_tensor.copy_(chunk)
                 else:
@@ -1198,25 +1557,29 @@ def _broadcast_sharded_state_dict(
                 if not is_ep_adapter_param:
                     full_tensor = full_tensor.to(device_type)
             else:
-                full_tensor = torch.empty(source_shape, device=device_type, dtype=source_dtype)
+                full_tensor = None if is_ep_adapter_param else torch.empty(source_shape, device=device_type, dtype=source_dtype)
             if not is_ep_adapter_param:
                 full_tensor = _broadcast_adapter_source_tensor(full_tensor, sharded_param)
+        elif state_source.streams_from_checkpoint:
+            sharded_sd[param_name] = state_source.read_local_shard(
+                param_name,
+                sharded_param,
+                source_shape=source_shape,
+                source_dtype=source_dtype,
+                device_type=device_type,
+                expert_spec=expert_shard_specs.get(param_name),
+                ep_rank=rank_to_ep_rank.get(rank, 0),
+            )
+            continue
         elif is_source_rank:
-            source_key = source_keys[param_name]
-            if source_key not in full_sd:
-                raise KeyError(
-                    f"Parameter '{param_name}' found in sharded model state dict but missing from full state dict.")
-            full_param = full_sd[source_key]
-            full_tensor = full_param.detach()
-            if isinstance(full_tensor, DTensor):
-                full_tensor = full_tensor.to_local()
-            # EP expert params: keep on CPU to avoid OOM; move chunks lazily in _scatter_ep_expert_tensor.
-            if not is_ep_expert_param:
-                full_tensor = full_tensor.to(device_type)
-            if tuple(full_tensor.shape) != tuple(source_shape) or full_tensor.dtype != source_dtype:
-                raise RuntimeError(f"Source metadata mismatch for '{param_name}': "
-                                   f'actual shape={tuple(full_tensor.shape)} dtype={full_tensor.dtype}, '
-                                   f'expected shape={source_shape} dtype={source_dtype}.')
+            full_tensor = state_source.full_tensor(
+                param_name,
+                source_keys[param_name],
+                source_shape=source_shape,
+                source_dtype=source_dtype,
+                device_type=device_type,
+                keep_on_cpu=is_ep_expert_param,
+            )
         else:
             full_tensor = None if is_ep_expert_param else torch.empty(
                 source_shape, device=device_type, dtype=source_dtype)

@@ -423,3 +423,23 @@ class PrivilegedView:
                     feature[key] = traj[key]
             features.append(feature)
         return features
+
+
+def pad_actor_rows(rows):
+    """Use one input width across ranks so V4 takes the same compressor branches in backward."""
+    lengths = [len(row['input_ids']) for row in rows]
+    width = max(lengths)
+    for row, length in zip(rows, lengths, strict=True):
+        if length == width:
+            continue
+        # These text-only trajectories already have next-token-aligned labels
+        # and response positions. Append masked tokens without shifting either.
+        if row.get('attention_mask') is None:
+            row['attention_mask'] = [1] * length
+        for field, fill in (('input_ids', 0), ('attention_mask', 0), ('labels', -100),
+                            ('completion_mask', 0), ('loss_scale', 0.0), ('position_ids', 0)):
+            values = row.get(field)
+            if values is not None:
+                values = values.tolist() if hasattr(values, 'tolist') else list(values)
+                row[field] = values + [fill] * (width - length)
+    return min(lengths), width

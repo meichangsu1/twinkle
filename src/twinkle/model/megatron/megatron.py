@@ -2757,7 +2757,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         return state
 
     @remote_function(collect='first', lazy_collect=False)
-    def get_peft_config_dict(self, adapter_name: str = None) -> Optional[Dict[str, Any]]:
+    def get_peft_config_dict(self, adapter_name: str = None, **export_format) -> Optional[Dict[str, Any]]:
         """Return the PEFT config as a dict for vLLM's PEFTHelper.
 
         Used by CheckpointEngineManager for LoRA-only weight sync.

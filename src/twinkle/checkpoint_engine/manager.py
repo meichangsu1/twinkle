@@ -115,6 +115,10 @@ class CheckpointEngineManager:
             if len(devices) != 1:
                 raise ValueError(f'Checkpoint endpoints require one compatible device platform, got {sorted(devices)}.')
             platform = devices.pop()
+        self._export_format = {}
+        if hasattr(sampler, 'direct_weight_sync_metadata'):
+            receiver = sampler_capabilities[0] if isinstance(sampler_capabilities, list) else sampler_capabilities
+            self._export_format = dict(weight_format='vllm', device_type=_wait(receiver)['device_type'])
         self.backend_cls = self.decide_backend_engine(platform, self.mode)
         if sync_backend not in ('full', 'delta_sharded'):
             raise ValueError(f'Unknown weight sync backend: {sync_backend}')
@@ -394,7 +398,8 @@ class CheckpointEngineManager:
         self._ensure_model_keys()
         _together(
             lambda: self.model.send_weights(
-                base_sync_done=base_sync_done, merge_and_sync=merge_and_sync, model_keys=self._model_keys),
+                base_sync_done=base_sync_done, merge_and_sync=merge_and_sync, model_keys=self._model_keys,
+                **self._export_format),
             lambda: receiver.receive_weights(base_sync_done=base_sync_done, peft_config=peft_config))
 
         self.model.finalize_checkpoint_engine()
@@ -427,7 +432,7 @@ class CheckpointEngineManager:
             lambda: self.model.send_weights_to_vllm(
                 targets, channel=self.channel, auth_key=self._auth_key,
                 base_sync_done=self.base_sync_done, merge_and_sync=merge_and_sync,
-                peft_config=peft_config, model_keys=self._model_keys),
+                peft_config=peft_config, model_keys=self._model_keys, **self._export_format),
             lambda: self.sampler.receive_weights_direct(
                 targets, auth_key=self._auth_key, base_sync_done=self.base_sync_done,
                 peft_config=peft_config))
@@ -493,7 +498,7 @@ class CheckpointEngineManager:
                 lambda b=base_sync_done, p=peft_config: self.model.send_weights_to_vllm(
                     targets, channel=channel, auth_key=self._auth_key,
                     base_sync_done=b, merge_and_sync=self._merge_and_sync,
-                    peft_config=p, model_keys=self._model_keys),
+                    peft_config=p, model_keys=self._model_keys, **self._export_format),
                 lambda b=base_sync_done, p=peft_config: sub.receive_weights_direct(
                     targets, auth_key=self._auth_key, base_sync_done=b, peft_config=p))
         logger.info('Warm via direct colocated IPC: %s new vLLM workers (defect118).', len(targets))
@@ -695,7 +700,7 @@ class CheckpointEngineManager:
         if not base_sync_done or merge_and_sync:
             return None
         if self._peft_config is None:
-            self._peft_config = self.model.get_peft_config_dict()
+            self._peft_config = self.model.get_peft_config_dict(**self._export_format)
         return self._peft_config
 
     def _ensure_model_keys(self):
@@ -742,12 +747,13 @@ class CheckpointEngineManager:
             base_sync_done=self.base_sync_done,
             merge_and_sync=merge_and_sync,
             model_keys=self._model_keys,
+            **self._export_format,
         )
-        self.sampler.receive_weights(
+        _wait(self.sampler.receive_weights(
             weights=weights,
             base_sync_done=self.base_sync_done,
             peft_config=peft_config,
-        )
+        ))
 
         if not self.base_sync_done:
             self.base_sync_done = True

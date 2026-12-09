@@ -14,6 +14,7 @@ def _manager(monkeypatch, *, shared=True, prefix="npu", fail=False):
     events = []
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.mode = "standalone"
+    manager._export_format = {}
     manager.rpc_timeout = None
     manager.backend = "hccl" if prefix == "npu" else "nccl"
     manager.backend_cls = NS(backend_name=manager.backend)
