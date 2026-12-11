@@ -66,8 +66,8 @@ def apply_expert_parallel(
 
     specs = []
     for block_name, block in find_moe_blocks_with_names(model):
-        spec = shard_experts(block, ep_world_size, ep_rank, cfg,
-                             clone_tensor_expert_weights=clone_tensor_expert_weights)
+        spec = shard_experts(
+            block, ep_world_size, ep_rank, cfg, clone_tensor_expert_weights=clone_tensor_expert_weights)
         patch_forward(block, ep_group, ep_world_size, cfg, block_name)
         specs.append(spec)
 
@@ -423,6 +423,7 @@ def _is_moe_experts(experts: Any) -> bool:
 
 
 def _shard_tensor_experts(experts: nn.Module, start: int, end: int, *, clone: bool = True) -> None:
+
     def local_shard(parameter: nn.Parameter) -> nn.Parameter:
         shard = parameter.detach()[start:end]
         return nn.Parameter(shard.clone() if clone else shard, requires_grad=parameter.requires_grad)

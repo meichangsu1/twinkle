@@ -36,7 +36,8 @@ async def weight_worker_rpc(engine, method, **kwargs):
 
 
 def validate_weight_receipts(replies, parallel, expected_count=None):
-    expected = {(dp, rank) for dp in range(parallel.data_parallel_size)
+    expected = {(dp, rank)
+                for dp in range(parallel.data_parallel_size)
                 for rank in range(parallel.tensor_parallel_size * parallel.pipeline_parallel_size)}
     received = {(r['dp'], r['rank']) for r in replies}
     counts = {r['count'] for r in replies}
@@ -157,8 +158,8 @@ class VLLMWeightSender:
         # silently switching its wire format to SHM.
         transfer_device = first_tensor.device if device is None else torch.device(device)
         # Device IPC only on this platform's own accelerator, and only when the platform supports it.
-        use_device_ipc = (transfer_device.type == Platform.device_prefix()
-                          and Platform.get_platform().supports_device_ipc())
+        use_device_ipc = (
+            transfer_device.type == Platform.device_prefix() and Platform.get_platform().supports_device_ipc())
         if self.engine is not None and transfer_device.type == 'npu':
             # A sampler's bucket feeds workers on different NPUs. Ascend device IPC
             # is only used by a trainer paired with its same-device worker.
@@ -217,9 +218,9 @@ class VLLMWeightSender:
         parallel = getattr(getattr(self.engine, 'vllm_config', None), 'parallel_config', None)
         dp_size = getattr(parallel, 'data_parallel_size', 1)
         pp_size = getattr(parallel, 'pipeline_parallel_size', 1)
-        endpoints = [zmq_handle] if dp_size * pp_size == 1 else [
-            f'{zmq_handle}.{group}' for group in range(dp_size * pp_size)]
-        zmq_timeout_s = get_timeout_s_from_env("TWINKLE_VLLM_IPC_TIMEOUT_S", 300)
+        endpoints = [zmq_handle
+                     ] if dp_size * pp_size == 1 else [f'{zmq_handle}.{group}' for group in range(dp_size * pp_size)]
+        zmq_timeout_s = get_timeout_s_from_env('TWINKLE_VLLM_IPC_TIMEOUT_S', 300)
         sockets = []
         loop = asyncio.get_running_loop()
 
@@ -245,10 +246,15 @@ class VLLMWeightSender:
             # A direct trainer sender has no AsyncLLM in this process: its
             # manager has already submitted the remote receiver RPC.
             if self.engine is not None:
-                worker_task = asyncio.create_task(weight_worker_rpc(
-                    self.engine, 'update_weights_from_ipc', peft_config=peft_config,
-                    base_sync_done=base_sync_done, use_shm=use_shm,
-                    zmq_handle=endpoints if len(endpoints) > 1 else zmq_handle, auth_key=auth_key))
+                worker_task = asyncio.create_task(
+                    weight_worker_rpc(
+                        self.engine,
+                        'update_weights_from_ipc',
+                        peft_config=peft_config,
+                        base_sync_done=base_sync_done,
+                        use_shm=use_shm,
+                        zmq_handle=endpoints if len(endpoints) > 1 else zmq_handle,
+                        auth_key=auth_key))
 
             # Send IPC/SHM handle, wait for worker ready (non-blocking)
             handle_payload = ipc_handle if use_device_ipc else {'name': shm_name, 'size': bucket_size}
@@ -366,9 +372,9 @@ class VLLMWeightSender:
                 peer.close()
             zmq_ctx.term()
             for endpoint in endpoints:
-                if not endpoint.startswith("ipc://"):
+                if not endpoint.startswith('ipc://'):
                     continue
-                ipc_path = endpoint[len("ipc://") :]
+                ipc_path = endpoint[len('ipc://'):]
                 try:
                     if os.path.exists(ipc_path):
                         os.remove(ipc_path)

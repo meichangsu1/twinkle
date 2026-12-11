@@ -81,8 +81,10 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         # reference keeps their CPU storage alive until the local shards are materialized.
         snapshot = {}
         if is_source_rank:
-            snapshot = {name: value.detach().cpu() if isinstance(value, torch.Tensor) else value
-                        for name, value in model.state_dict().items()}
+            snapshot = {
+                name: value.detach().cpu() if isinstance(value, torch.Tensor) else value
+                for name, value in model.state_dict().items()
+            }
         self.set_rank0_pre_ep_full_state_dict(snapshot)
         self._pre_ep_state_captured = True
 
@@ -386,8 +388,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         optim_state = torch.load(input_path, map_location='cpu', weights_only=True) if master else {}
         if master:
             remap_optimizer_state_names(optim_state, param_name_mapping or {})
-        metadata = [optim_state.get('twinkle_ep_size'),
-                    {name for name, slots in optim_state.get('state', {}).items() if not slots}]
+        metadata = [
+            optim_state.get('twinkle_ep_size'),
+            {name
+             for name, slots in optim_state.get('state', {}).items() if not slots}
+        ]
         if dist.is_initialized():
             dist.broadcast_object_list(metadata, src=0)
         saved_ep_size, empty_states = metadata
@@ -554,8 +559,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
-                state_dict[name] = self._gather_ep_state_tensor(
-                    name, local_full, ep_group, ep_world_size, lora_b_expert_counts.get(name))
+                state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size,
+                                                                lora_b_expert_counts.get(name))
             else:
                 state_dict[name] = local_full.cpu()
 
@@ -601,8 +606,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 tensor = tensor.to(Platform.get_local_device())
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
-                state_dict[name] = self._gather_ep_state_tensor(
-                    name, local_full, ep_group, ep_world_size, lora_b_expert_counts.get(name))
+                state_dict[name] = self._gather_ep_state_tensor(name, local_full, ep_group, ep_world_size,
+                                                                lora_b_expert_counts.get(name))
             else:
                 state_dict[name] = local_full.cpu()
 
@@ -661,7 +666,10 @@ def _collect_lora_b_expert_counts(model: nn.Module) -> Dict[str, int]:
     return counts
 
 
-def _narrow_ep_expert_tensor(value: torch.Tensor, shard_dim: int, ep_rank: int, ep_world_size: int,
+def _narrow_ep_expert_tensor(value: torch.Tensor,
+                             shard_dim: int,
+                             ep_rank: int,
+                             ep_world_size: int,
                              local_experts: Optional[int] = None) -> torch.Tensor:
     """One EP rank's part of a full expert tensor; ``local_experts`` marks a rank-major ``lora_B``."""
     if local_experts:
@@ -1287,8 +1295,13 @@ def _broadcast_sharded_state_dict(
         )
         return local_tensor
 
-    def _scatter_ep_tensor_from_source(full_tensor, local_tensor, *, shard_dim: int, shard_size: int,
-                                       local_experts: Optional[int] = None, source_rank=local_source_rank,
+    def _scatter_ep_tensor_from_source(full_tensor,
+                                       local_tensor,
+                                       *,
+                                       shard_dim: int,
+                                       shard_size: int,
+                                       local_experts: Optional[int] = None,
+                                       source_rank=local_source_rank,
                                        target_ranks=local_ranks):
         if rank == source_rank:
             if full_tensor is None:
@@ -1298,8 +1311,8 @@ def _broadcast_sharded_state_dict(
                 if target_rank not in rank_to_ep_rank:
                     raise RuntimeError(f'Missing EP rank mapping for global rank {target_rank}.')
                 ep_rank = rank_to_ep_rank[target_rank]
-                chunk = _narrow_ep_expert_tensor(
-                    full_tensor, shard_dim, ep_rank, ep_world_size, local_experts).to(device_type)
+                chunk = _narrow_ep_expert_tensor(full_tensor, shard_dim, ep_rank, ep_world_size,
+                                                 local_experts).to(device_type)
                 if target_rank == rank:
                     local_tensor.copy_(chunk)
                 else:
@@ -1329,7 +1342,8 @@ def _broadcast_sharded_state_dict(
                 if not is_ep_adapter_param:
                     full_tensor = full_tensor.to(device_type)
             else:
-                full_tensor = None if is_ep_adapter_param else torch.empty(source_shape, device=device_type, dtype=source_dtype)
+                full_tensor = None if is_ep_adapter_param else torch.empty(
+                    source_shape, device=device_type, dtype=source_dtype)
             if not is_ep_adapter_param:
                 dist.broadcast(full_tensor, src=0)
         elif is_source_rank:

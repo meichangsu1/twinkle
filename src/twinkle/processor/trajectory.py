@@ -459,8 +459,8 @@ def pad_actor_rows(rows):
         # and response positions. Append masked tokens without shifting either.
         if row.get('attention_mask') is None:
             row['attention_mask'] = [1] * length
-        for field, fill in (('input_ids', 0), ('attention_mask', 0), ('labels', -100),
-                            ('completion_mask', 0), ('loss_scale', 0.0), ('position_ids', 0)):
+        for field, fill in (('input_ids', 0), ('attention_mask', 0), ('labels', -100), ('completion_mask', 0),
+                            ('loss_scale', 0.0), ('position_ids', 0)):
             values = row.get(field)
             if values is not None:
                 values = values.tolist() if hasattr(values, 'tolist') else list(values)

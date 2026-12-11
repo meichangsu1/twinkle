@@ -915,8 +915,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._ensure_optimizer_dp_groups()
         model = self.strategy.unwrap_model(self.model)
         ep_fsdp_mesh = getattr(self.strategy, 'ep_fsdp_device_mesh', None)
-        reuse_source_storage = (isinstance(self.strategy, NativeFSDPStrategy)
-                                and self.strategy.can_reuse_pre_ep_tensor_storage())
+        reuse_source_storage = (
+            isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.can_reuse_pre_ep_tensor_storage())
         apply_expert_parallel(
             model,
             self.device_mesh,
@@ -2764,8 +2764,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if not converter or peft_config is None:
                 raise ValueError('Saving a rollout adapter requires a matching weight converter and a PEFT adapter.')
             # These are already gathered CPU tensors. Capture layout metadata before the async writer starts.
-            rollout_adapter = converter.convert_adapter(processed_state_dict.items(),
-                                                        expert_adapters=converter.adapter_layouts(model))
+            rollout_adapter = converter.convert_adapter(
+                processed_state_dict.items(), expert_adapters=converter.adapter_layouts(model))
 
         # Optimizer/scheduler/scaler/rng state goes through the strategy's save protocol (collectives),
         # so it stays synchronous; async only offloads the staged weight/tokenizer/trainer-state I/O.
@@ -3601,8 +3601,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         converter = self._rollout_weight_converter
         if converter and base_sync_done and not merge_and_sync:
             state = self._get_adapter_state_dict_for_save(adapter_name)
-            return converter.convert_adapter(state.items(), receiver_keys=model_keys,
-                                             expert_adapters=converter.adapter_layouts(model))
+            return converter.convert_adapter(
+                state.items(), receiver_keys=model_keys, expert_adapters=converter.adapter_layouts(model))
 
         def _checkpoint_tensor(tensor):
             # Stage a (possibly CPU-offloaded) DTensor onto the device before the full_tensor all-gather.
@@ -3691,8 +3691,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         weights = weight_generator()
         if converter:
-            return converter.convert_base(weights, receiver_keys=model_keys,
-                                          expert_shards=getattr(self.strategy, 'iter_ep_expert_shards', None))
+            return converter.convert_base(
+                weights, receiver_keys=model_keys, expert_shards=getattr(self.strategy, 'iter_ep_expert_shards', None))
         return weights
 
     # ── Paired EMA support (policy→reference via checkpoint-engine) ─────────

@@ -232,8 +232,11 @@ class TwinkleWorkerExtension:
                 independent=independent)
 
         parallel = getattr(getattr(self, 'vllm_config', None), 'parallel_config', None)
-        return {'dp': int(getattr(parallel, 'data_parallel_index', 0) or 0), 'rank': getattr(self, 'rank', 0),
-                'count': received}
+        return {
+            'dp': int(getattr(parallel, 'data_parallel_index', 0) or 0),
+            'rank': getattr(self, 'rank', 0),
+            'count': received
+        }
 
     def _receive_weights_from_ipc(
         self,
@@ -449,8 +452,8 @@ class TwinkleWorkerExtension:
                         # Colocated low-headroom sync: the assembly buffer may exceed free GPU memory;
                         # fall back to CPU so the receive completes (the copy_ below crosses devices).
                         try:
-                            assembly = torch.empty(total_nbytes, dtype=torch.uint8,
-                                                   device='cpu' if stage_lora_on_cpu else buffer.device)
+                            assembly = torch.empty(
+                                total_nbytes, dtype=torch.uint8, device='cpu' if stage_lora_on_cpu else buffer.device)
                         except torch.OutOfMemoryError:
                             logger.warning(f'the {total_nbytes}-byte assembly buffer for received weight {name!r} '
                                            'does not fit in free device memory; assembling it on the CPU instead, '

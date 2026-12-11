@@ -1,10 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Export Transformers DeepSeek-V4 tensors in the layouts vLLM-Ascend loads."""
-from pathlib import Path
-from types import SimpleNamespace
-
 import json
 import re
+from pathlib import Path
+from types import SimpleNamespace
 
 from .base import ExpertAdapterLayout, WeightConverter
 
@@ -78,8 +77,9 @@ def _receiver_parameter_name(name: str) -> str:
         name = name.replace('embed.', 'embed_tokens.')
     if 'attn' in name and 'self_attn' not in name:
         name = name.replace('.attn.', '.self_attn.')
-    return (name.replace('.ffn.', '.mlp.').replace('.ffn_norm.', '.post_attention_layernorm.')
-            .replace('.attn_norm.', '.input_layernorm.'))
+    return (name.replace('.ffn.',
+                         '.mlp.').replace('.ffn_norm.',
+                                          '.post_attention_layernorm.').replace('.attn_norm.', '.input_layernorm.'))
 
 
 def _with_base_layer(name: str) -> str | None:
@@ -113,8 +113,9 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
 
     def adapter_layouts(self, model):
         return {
-            name.removeprefix('base_model.model.'): ExpertAdapterLayout(
-                module.parameter_name, self.context.config.n_routed_experts, module._did_swap_in_out_features)
+            name.removeprefix('base_model.model.'):
+            ExpertAdapterLayout(module.parameter_name, self.context.config.n_routed_experts,
+                                module._did_swap_in_out_features)
             for name, module in model.named_modules() if hasattr(module, 'parameter_name')
         }
 
@@ -151,7 +152,7 @@ class DeepSeekV4AscendWeightConverter(WeightConverter):
                     raise ValueError(f'Unexpected fused expert shape {tuple(tensor.shape)} for {name}')
                 # FSDP has gathered [E, 2I, H] or [E, H, I]. Yield storage views so
                 # splitting experts needs no second layer-sized allocation on NPU.
-                shards = expert_shards(tensor) if expert_shards is not None else ((0, tensor),)
+                shards = expert_shards(tensor) if expert_shards is not None else ((0, tensor), )
                 for start, shard in shards:
                     for expert, matrix in enumerate(shard.unbind(0), start=start):
                         parts = zip(('w1', 'w3'), matrix.chunk(2, dim=0), strict=True) if gate_up else [('w2', matrix)]

@@ -574,7 +574,8 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         if device is None:
             return None
         if getattr(self, '_direct_weight_targets', None) is None:
-            self._direct_weight_targets = self._run_in_loop(weight_worker_rpc(self.engine.engine, 'weight_sync_metadata'))
+            self._direct_weight_targets = self._run_in_loop(
+                weight_worker_rpc(self.engine.engine, 'weight_sync_metadata'))
         return self._direct_weight_targets
 
     @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
@@ -583,8 +584,13 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
 
         async def receive():
             engine = self.engine.engine
-            replies = await weight_worker_rpc(engine, 'update_weights_direct', targets=targets, auth_key=auth_key,
-                                              base_sync_done=base_sync_done, peft_config=peft_config)
+            replies = await weight_worker_rpc(
+                engine,
+                'update_weights_direct',
+                targets=targets,
+                auth_key=auth_key,
+                base_sync_done=base_sync_done,
+                peft_config=peft_config)
             parallel = getattr(getattr(engine, 'vllm_config', None), 'parallel_config', None)
             if parallel is not None:
                 validate_weight_receipts(replies, parallel)

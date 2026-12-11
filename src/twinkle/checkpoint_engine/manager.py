@@ -756,11 +756,12 @@ class CheckpointEngineManager:
             merge_and_sync=merge_and_sync,
             model_keys=self._model_keys,
         )
-        _wait(self.sampler.receive_weights(
-            weights=weights,
-            base_sync_done=self.base_sync_done,
-            peft_config=peft_config,
-        ))
+        _wait(
+            self.sampler.receive_weights(
+                weights=weights,
+                base_sync_done=self.base_sync_done,
+                peft_config=peft_config,
+            ))
 
         if not self.base_sync_done:
             self.base_sync_done = True

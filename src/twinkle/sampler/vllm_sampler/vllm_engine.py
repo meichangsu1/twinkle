@@ -840,7 +840,9 @@ class VLLMEngine(BaseSamplerEngine):
             lora_name=lora_name,
             lora_int_id=lora_int_id,
             lora_path=lora_path,
-            **({'is_3d_lora_weight': True} if fused_experts else {}),
+            **({
+                'is_3d_lora_weight': True
+            } if fused_experts else {}),
         )
 
         logger.info(f'Loading LoRA from {lora_path}')
