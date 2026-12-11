@@ -10,12 +10,19 @@ Four-node smoke test (16 NPUs per node), from the Ray head:
         --model-dir /shared/model --dataset-path /shared/train.jsonl \
         --npus 64 --npus-per-node 16 --actor-ep 32 --tp 8 --rollout-dp 2 \
         --prompts-per-step 32 --group-size 2 --max-new-tokens 64 --steps 2
+
+Plot the saved steps during or after training (requires matplotlib):
+    python cookbook/rl/grpo/plot_deepseek_v4_grpo.py output/dsv4-grpo
+
+For live curves, pass --tensorboard and run:
+    tensorboard --logdir output/dsv4-grpo/tensorboard
 """
 import argparse
 import json
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 
 from peft import LoraConfig
 from safetensors import safe_open
@@ -104,6 +111,27 @@ def save_rollouts(output_dir, step, policy_version, rows):
     return path
 
 
+def write_tensorboard_step(writer, record, rows, rewards):
+    step = record['step']
+    for key, value in record['actor'].items():
+        # TrainMetric also returns display strings such as "2.3 iters/s".
+        try:
+            scalar = float(value)
+        except (TypeError, ValueError):
+            continue
+        writer.add_scalar(f'actor/{key}', scalar, step)
+    groups = {}
+    for row, reward in zip(rows, rewards, strict=True):
+        groups.setdefault(row['group_key'], set()).add(reward)
+    writer.add_scalar('rollout/mean_reward', sum(rewards) / len(rows), step)
+    writer.add_scalar('rollout/mixed_reward_group_fraction', sum(len(g) > 1 for g in groups.values()) / len(groups), step)
+    writer.add_scalar('rollout/mean_response_tokens', sum(len(row['response_token_ids']) for row in rows) / len(rows), step)
+    writer.add_scalar('rollout/truncated_fraction', sum(row['stop_reason'] == 'length' for row in rows) / len(rows), step)
+    for phase in ('sample', 'train', 'sync', 'step'):
+        writer.add_scalar(f'time/{phase}_seconds', record[f'{phase}_seconds'], step)
+    writer.flush()
+
+
 def build_actor(model_id, actor_mesh, template, args):
     actor = TransformersModel(model_id=model_id, model_cls='DeepseekV4ForCausalLM', device_mesh=actor_mesh,
                               remote_group='actor', mixed_precision='bf16', dtype='bfloat16',
@@ -153,6 +181,7 @@ def main():
                         help='Also write rollout_adapter/ in vLLM layout for independent file-vs-IPC checks.')
     parser.add_argument('--save-every', type=int, default=1)
     parser.add_argument('--resume', type=Path)
+    parser.add_argument('--tensorboard', action='store_true', help='Write live curves to OUTPUT_DIR/tensorboard.')
     parser.add_argument('--tp', type=int, required=True)
     parser.add_argument('--pp', type=int, default=1, help='Pipeline stages per rollout replica.')
     parser.add_argument('--actor-ep', type=int, default=1,
@@ -166,7 +195,7 @@ def main():
     parser.add_argument('--max-new-tokens', type=int, default=1024,
                         help='Maximum generated tokens per response (use 64 for a short smoke test).')
     parser.add_argument('--output-dir', default='output/dsv4-grpo',
-                        help='Save checkpoints here and scored samples in rollouts/step-N.jsonl after each rollout.')
+                        help='Save checkpoints, scored rollouts, and per-update metrics here.')
     args = parser.parse_args()
     colocate = args.mode == 'colocate'
     if not colocate and (args.npus_per_node < 1 or args.npus % (2 * args.npus_per_node)):
@@ -220,6 +249,11 @@ def main():
         actor = build_actor(model_id, actor_mesh, template, args)
         resources.callback(actor.close)
         progress = (actor.resume_from_checkpoint(str(args.resume), adapter_name='default') if args.resume else {})
+        writer = None
+        if args.tensorboard:
+            from torch.utils.tensorboard import SummaryWriter
+            writer = resources.enter_context(SummaryWriter(
+                log_dir=str(Path(args.output_dir) / 'tensorboard'), purge_step=progress.get('cur_step', 0) + 1))
         if colocate:
             actor.offload_to_cpu()
         sampler = vLLMSampler(model_id=model_id, device_mesh=rollout_mesh, remote_group='rollout',
@@ -243,9 +277,12 @@ def main():
         version = manager.version()
         consumed = progress.get('consumed_train_samples', 0)
         for step in range(progress.get('cur_step', 0), args.steps):
+            step_start = perf_counter()
             prompts = [dataset[(consumed + i) % len(dataset)] for i in range(prompts_per_step)]
             logger.info('step=%d stage=rollout_sample published_version=%d', step + 1, version)
+            sample_start = perf_counter()
             responses = sampler.sample(prompts, sampling)
+            sample_seconds = perf_counter() - sample_start
             if len(responses) != len(prompts):
                 raise RuntimeError('Missing GRPO prompt responses.')
             rows = training_rows(responses, args.group_size, step)
@@ -262,9 +299,12 @@ def main():
             shortest, actor_width = pad_actor_rows(rows)
             logger.info('step=%d stage=forward_backward min_seq_len=%d actor_seq_len=%d', step + 1, shortest,
                         actor_width)
+            train_start = perf_counter()
             actor.forward_backward(inputs=rows, micro_batch_size=1)
             logger.info('step=%d stage=optimizer_step', step + 1)
             actor.clip_grad_and_step()
+            train_seconds = perf_counter() - train_start
+            actor_metrics = actor.calculate_metric(is_training=True)
             if (step + 1) % args.save_every == 0 or step + 1 == args.steps:
                 actor.save(f'step-{step + 1}', output_dir=args.output_dir, adapter_name='default',
                            save_optimizer=True, save_rollout_adapter=args.save_rollout_adapter, consumed_train_samples=consumed,
@@ -272,8 +312,20 @@ def main():
             if colocate:
                 actor.offload_to_cpu()
             logger.info('step=%d stage=sync_weights', step + 1)
+            sync_start = perf_counter()
             manager.sync_weights(merge_and_sync=False)
+            sync_seconds = perf_counter() - sync_start
             version = manager.version()
+            metrics_dir = Path(args.output_dir) / 'metrics'
+            metrics_dir.mkdir(parents=True, exist_ok=True)
+            record = dict(step=step + 1, actor=actor_metrics, sample_seconds=sample_seconds,
+                          train_seconds=train_seconds, sync_seconds=sync_seconds, step_seconds=perf_counter() - step_start)
+            with TemporaryDirectory(dir=metrics_dir) as tmp:
+                pending = Path(tmp) / f'step-{step + 1}.json'
+                pending.write_text(json.dumps(record), encoding='utf-8')
+                pending.replace(metrics_dir / pending.name)
+            if writer is not None:
+                write_tensorboard_step(writer, record, rows, rewards)
             logger.info('step=%s published_version=%s accuracy=%.4f', step + 1, version,
                         sum(rewards) / len(rewards))
 
