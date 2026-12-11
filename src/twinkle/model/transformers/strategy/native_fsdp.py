@@ -11,8 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, S
 from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_key, key_belongs_to_adapter
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
 from twinkle.utils.framework import Torch
-from .base import TransformerStrategyBase
-from .base import fsdp_pretrained_load_context
+from .base import TransformerStrategyBase, fsdp_pretrained_load_context
 from .mixed_precision import parse_mp_overrides
 
 if TYPE_CHECKING:
@@ -171,10 +170,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 if not use_meta:
                     _place_ep_experts_on_local_device(model, self.ep_fsdp_device_mesh)
             mp_policy = _build_mp_policy(self.mixed_precision, self._mp_overrides)
-            logger.info(
-                "FSDP precision: parameter_storage_dtypes=%s, mixed_precision=%s, policy=%s",
-                sorted({str(param.dtype) for param in model.parameters()}),
-                self.mixed_precision, mp_policy)
+            logger.info('FSDP precision: parameter_storage_dtypes=%s, mixed_precision=%s, policy=%s',
+                        sorted({str(param.dtype)
+                                for param in model.parameters()}), self.mixed_precision, mp_policy)
             reshard_after_forward = self.fsdp_config.get('reshard_after_forward', True)
 
             if ep_enabled:
@@ -307,7 +305,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def needs_wrapped_optimizer_state(self) -> bool:
         return self.device_mesh is not None
 
-    def save_optimizer_checkpoint(self, model, optimizer, output_path: str, *, param_name_mapping=None,
+    def save_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  output_path: str,
+                                  *,
+                                  param_name_mapping=None,
                                   param_state_transform=None):
         import torch
 
@@ -356,7 +359,12 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 transform_optimizer_state_tensors(optim_state, param_state_transform)
             torch.save(optim_state, output_path)
 
-    def load_optimizer_checkpoint(self, model, optimizer, input_path: str, *, param_name_mapping=None,
+    def load_optimizer_checkpoint(self,
+                                  model,
+                                  optimizer,
+                                  input_path: str,
+                                  *,
+                                  param_name_mapping=None,
                                   param_state_transform=None):
         import torch
 
@@ -442,9 +450,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         what this call moved. Passing neither piece still releases the caching allocator.
         """
         import torch
-        from twinkle.model.offload import (
-            move_grads, move_optimizer_state, offload_record, parameter_device, record_offload,
-            release_caching_allocator)
+
+        from twinkle.model.offload import (move_grads, move_optimizer_state, offload_record, parameter_device,
+                                           record_offload, release_caching_allocator)
 
         module = self.unwrap_model(model)
         if not offload_model and optimizer is None:
@@ -470,6 +478,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
     def reload_to_gpu(self, model, optimizer=None) -> None:
         """Bring back the shard and optimizer state :meth:`offload_to_cpu` moved."""
         import torch
+
         from twinkle.model.offload import clear_offload_record, move_grads, move_optimizer_state, offload_record
 
         moved_model, moved_optimizer = offload_record(self)
@@ -662,8 +671,7 @@ def _narrow_ep_expert_tensor(value: torch.Tensor, shard_dim: int, ep_rank: int, 
     return value.narrow(shard_dim, ep_rank * chunk, chunk).contiguous()
 
 
-def _effective_mp_dtypes(mixed_precision: str,
-                         overrides: Optional[Dict[str, torch.dtype]] = None) -> tuple:
+def _effective_mp_dtypes(mixed_precision: str, overrides: Optional[Dict[str, torch.dtype]] = None) -> tuple:
     """Resolve the base string + overrides into the three effective field dtypes.
 
     ``mixed_precision`` sets the base dtype shared by all three fields ('no'/'fp8' leave the
@@ -672,9 +680,9 @@ def _effective_mp_dtypes(mixed_precision: str,
     """
     base_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(mixed_precision)
     overrides = overrides or {}
-    return (overrides.get('param_dtype', base_dtype),
-            overrides.get('reduce_dtype', base_dtype),
-            overrides.get('output_dtype', base_dtype))
+    return (overrides.get('param_dtype',
+                          base_dtype), overrides.get('reduce_dtype',
+                                                     base_dtype), overrides.get('output_dtype', base_dtype))
 
 
 def _check_mp_dtypes(mixed_precision: str, overrides: Optional[Dict[str, torch.dtype]]) -> None:
@@ -687,11 +695,10 @@ def _check_mp_dtypes(mixed_precision: str, overrides: Optional[Dict[str, torch.d
     """
     param_dtype, _, output_dtype = _effective_mp_dtypes(mixed_precision, overrides)
     if output_dtype is not None and output_dtype != param_dtype:
-        raise ValueError(
-            f"fsdp_config['mixed_precision'] must not give output_dtype ({output_dtype}) a different "
-            f"effective dtype than param_dtype ({param_dtype}) [mixed_precision={mixed_precision!r}]: "
-            f'the unit-boundary dtype cast breaks gradient-checkpointing recompute. Set output_dtype '
-            f'equal to param_dtype or leave both unconfigured; reduce_dtype is unconstrained.')
+        raise ValueError(f"fsdp_config['mixed_precision'] must not give output_dtype ({output_dtype}) a different "
+                         f'effective dtype than param_dtype ({param_dtype}) [mixed_precision={mixed_precision!r}]: '
+                         f'the unit-boundary dtype cast breaks gradient-checkpointing recompute. Set output_dtype '
+                         f'equal to param_dtype or leave both unconfigured; reduce_dtype is unconstrained.')
 
 
 def _build_mp_policy(mixed_precision: str,
@@ -751,10 +758,7 @@ def _get_decoder_layers(model: nn.Module) -> Optional[List[nn.Module]]:
             # _no_split_modules can name nested ancestors and descendants; fully_shard on overlapping
             # meshes raises, so keep only the innermost units (ancestors are sharded by the final wrap).
             layer_set = set(layers)
-            layers = [
-                m for m in layers
-                if not ((set(m.modules()) - {m}) & layer_set)
-            ]
+            layers = [m for m in layers if not ((set(m.modules()) - {m}) & layer_set)]
             return layers or None
 
     inner_model = getattr(model, 'model', None)

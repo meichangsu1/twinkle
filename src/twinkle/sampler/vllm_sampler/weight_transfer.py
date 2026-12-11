@@ -3,10 +3,9 @@ import asyncio
 import contextlib
 import os
 import re
+import torch
 import uuid
 from typing import Optional
-
-import torch
 
 from twinkle import Platform, get_logger
 from twinkle.checkpoint_engine.zmq_auth import send_auth_pyobj
@@ -63,20 +62,20 @@ class VLLMWeightSender:
 
         context = zmq.Context()
         socket = context.socket(zmq.REQ)
-        timeout = get_timeout_s_from_env("TWINKLE_VLLM_IPC_TIMEOUT_S", 300)
+        timeout = get_timeout_s_from_env('TWINKLE_VLLM_IPC_TIMEOUT_S', 300)
         configure_zmq_socket(socket, timeout_ms=timeout * 1000, linger=0)
         socket.bind(endpoint)
         try:
 
             def handshake():
-                send_auth_pyobj(socket, {"empty": True}, auth_key)
+                send_auth_pyobj(socket, {'empty': True}, auth_key)
                 socket.recv()
 
             await asyncio.get_running_loop().run_in_executor(None, handshake)
         finally:
             socket.close()
             context.term()
-            if endpoint.startswith("ipc://") and os.path.exists(endpoint[6:]):
+            if endpoint.startswith('ipc://') and os.path.exists(endpoint[6:]):
                 os.remove(endpoint[6:])
 
     @staticmethod
@@ -97,7 +96,7 @@ class VLLMWeightSender:
         base_sync_done: bool = False,
         bucket_size_mb: int = 2048,
         zmq_handle: str | None = None,
-        auth_key: str = "",
+        auth_key: str = '',
         device: torch.device | None = None,
         direct_large_tensors: bool = False,
         **kwargs,
@@ -117,7 +116,6 @@ class VLLMWeightSender:
         import asyncio
         import gc
         import time
-
         import zmq
 
         start_time = time.time()
@@ -130,7 +128,7 @@ class VLLMWeightSender:
                     yield item
 
             weight_aiter = _dict_iter()
-        elif hasattr(weights, "__aiter__"):
+        elif hasattr(weights, '__aiter__'):
             weight_aiter = weights.__aiter__()
         else:
             # sync generator / iterable
@@ -148,7 +146,7 @@ class VLLMWeightSender:
         try:
             first_name, first_tensor = await weight_aiter.__anext__()
         except StopAsyncIteration:
-            logger.warning("update_weights called with empty weights")
+            logger.warning('update_weights called with empty weights')
             if self.engine is None and zmq_handle is not None:
                 await self._send_empty(zmq_handle, auth_key)
             if self.engine is not None or (base_sync_done and peft_config):
@@ -171,13 +169,13 @@ class VLLMWeightSender:
         # when multiple sampler actors share the same device UUID.
         device_uuid = Platform.get_vllm_device_uuid(0)
         sync_id = uuid.uuid4().hex
-        zmq_handle = zmq_handle or f"ipc:///tmp/twinkle-ipc-{device_uuid}-{os.getpid()}-{sync_id}.sock"
+        zmq_handle = zmq_handle or f'ipc:///tmp/twinkle-ipc-{device_uuid}-{os.getpid()}-{sync_id}.sock'
 
-        env_bucket_mb = os.environ.get("TWINKLE_VLLM_BUCKET_SIZE_MB")
+        env_bucket_mb = os.environ.get('TWINKLE_VLLM_BUCKET_SIZE_MB')
         if env_bucket_mb is not None:
             bucket_size_mb = int(env_bucket_mb)
         if bucket_size_mb <= 0:
-            raise ValueError(f"bucket_size_mb must be > 0, got {bucket_size_mb}")
+            raise ValueError(f'bucket_size_mb must be > 0, got {bucket_size_mb}')
 
         bucket_size = bucket_size_mb << 20
         lora_mode = bool(base_sync_done and peft_config)
@@ -194,10 +192,8 @@ class VLLMWeightSender:
             # Reuse a long-lived IPC bucket whenever the requested size fits: the handle is shipped
             # to every subsequent sync so each worker's cache stays warm (no per-sync mapping).
             need_realloc = (
-                self._ipc_buffer is None
-                or self._ipc_buffer_size < bucket_size
-                or self._ipc_buffer.device != transfer_device
-            )
+                self._ipc_buffer is None or self._ipc_buffer_size < bucket_size
+                or self._ipc_buffer.device != transfer_device)
             if need_realloc:
                 # Drop the old handle/buffer before allocating a bigger one
                 # so we do not briefly hold both and double the peak usage.
@@ -212,7 +208,7 @@ class VLLMWeightSender:
         else:
             from multiprocessing import shared_memory
 
-            shm_name = f"twinkle_weights_{uuid.uuid4().hex}"
+            shm_name = f'twinkle_weights_{uuid.uuid4().hex}'
             shm = shared_memory.SharedMemory(name=shm_name, create=True, size=bucket_size)
             buffer = torch.frombuffer(shm.buf, dtype=torch.uint8)
 
@@ -236,7 +232,7 @@ class VLLMWeightSender:
                 for peer in sockets:
                     peer.recv()
             except zmq.error.Again as e:
-                raise RuntimeError(f"IPC timeout ({zmq_timeout_s}s) during {where} on {zmq_handle}") from e
+                raise RuntimeError(f'IPC timeout ({zmq_timeout_s}s) during {where} on {zmq_handle}') from e
 
         n_weights = 0
         worker_task: asyncio.Future | None = None
@@ -255,8 +251,8 @@ class VLLMWeightSender:
                     zmq_handle=endpoints if len(endpoints) > 1 else zmq_handle, auth_key=auth_key))
 
             # Send IPC/SHM handle, wait for worker ready (non-blocking)
-            handle_payload = ipc_handle if use_device_ipc else {"name": shm_name, "size": bucket_size}
-            await loop.run_in_executor(None, _zmq_send_recv, handle_payload, "handle handshake")
+            handle_payload = ipc_handle if use_device_ipc else {'name': shm_name, 'size': bucket_size}
+            await loop.run_in_executor(None, _zmq_send_recv, handle_payload, 'handle handshake')
 
             # Stream weights into buckets and send to worker
             async def _chain_first():
@@ -270,44 +266,51 @@ class VLLMWeightSender:
             current_expert_layer: str | None = None
 
             def _get_expert_layer_prefix(weight_name: str) -> str | None:
-                m = re.match(r"^(.*\.mlp\.experts)\.\d+\.", weight_name)
+                m = re.match(r'^(.*\.mlp\.experts)\.\d+\.', weight_name)
                 return m.group(1) if m else None
 
             async def _flush_bucket(is_last: bool) -> None:
                 nonlocal offset, bucket_meta, current_expert_layer
                 if not bucket_meta and not is_last:
                     return
-                if buffer.device.type != "cpu":
+                if buffer.device.type != 'cpu':
                     Torch.synchronize()
                 await loop.run_in_executor(
                     None,
                     _zmq_send_recv,
                     {
-                        "bucket_meta": bucket_meta,
-                        "is_last": is_last,
+                        'bucket_meta': bucket_meta,
+                        'is_last': is_last,
                     },
-                    "final bucket" if is_last else "bucket flush",
+                    'final bucket' if is_last else 'bucket flush',
                 )
                 offset = 0
                 bucket_meta = []
                 current_expert_layer = None
 
             async for name, weight in _chain_first():
-                if use_shm and weight.device.type != "cpu":
+                if use_shm and weight.device.type != 'cpu':
                     weight = weight.cpu()
                 if not weight.is_contiguous():
                     weight = weight.contiguous()
 
                 weight_u8 = weight.view(-1).view(torch.uint8)
                 total_nbytes = int(weight_u8.numel())
-                if (direct_large_tensors and use_device_ipc and not lora_mode
-                        and weight.device == transfer_device and total_nbytes > bucket_size):
+                if (direct_large_tensors and use_device_ipc and not lora_mode and weight.device == transfer_device
+                        and total_nbytes > bucket_size):
                     await _flush_bucket(is_last=False)
                     Torch.synchronize(transfer_device)
-                    await loop.run_in_executor(None, _zmq_send_recv, {
-                        'bucket_meta': [{'name': name, 'shape': weight.shape, 'dtype': weight.dtype,
-                                         'handle': reduce_tensor(weight)}], 'is_last': False,
-                    }, 'large tensor IPC')
+                    await loop.run_in_executor(
+                        None, _zmq_send_recv, {
+                            'bucket_meta': [{
+                                'name': name,
+                                'shape': weight.shape,
+                                'dtype': weight.dtype,
+                                'handle': reduce_tensor(weight)
+                            }],
+                            'is_last':
+                            False,
+                        }, 'large tensor IPC')
                     n_weights += 1
                     continue
                 expert_layer_prefix = _get_expert_layer_prefix(name) if lora_mode else None
@@ -328,21 +331,19 @@ class VLLMWeightSender:
                         await _flush_bucket(is_last=False)
 
                     chunk_nbytes = min(bucket_size - offset, total_nbytes - chunk_offset)
-                    buffer[offset : offset + chunk_nbytes].copy_(
-                        weight_u8[chunk_offset : chunk_offset + chunk_nbytes],
+                    buffer[offset:offset + chunk_nbytes].copy_(
+                        weight_u8[chunk_offset:chunk_offset + chunk_nbytes],
                         non_blocking=True,
                     )
-                    bucket_meta.append(
-                        {
-                            "name": name,
-                            "shape": weight.shape,
-                            "dtype": weight.dtype,
-                            "offset": offset,
-                            "nbytes": chunk_nbytes,
-                            "chunk_offset": chunk_offset,
-                            "total_nbytes": total_nbytes,
-                        }
-                    )
+                    bucket_meta.append({
+                        'name': name,
+                        'shape': weight.shape,
+                        'dtype': weight.dtype,
+                        'offset': offset,
+                        'nbytes': chunk_nbytes,
+                        'chunk_offset': chunk_offset,
+                        'total_nbytes': total_nbytes,
+                    })
                     offset += chunk_nbytes
                     chunk_offset += chunk_nbytes
                 n_weights += 1
@@ -384,5 +385,5 @@ class VLLMWeightSender:
                 gc.collect()
 
         elapsed = time.time() - start_time
-        mode = "LoRA" if base_sync_done and peft_config else "base"
+        mode = 'LoRA' if base_sync_done and peft_config else 'base'
         logger.info(f"Updated {n_weights} {mode} weights via {'IPC' if use_device_ipc else 'SHM'} in {elapsed:.2f}s")
