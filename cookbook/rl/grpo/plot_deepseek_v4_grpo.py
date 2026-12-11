@@ -23,7 +23,7 @@ def read_rollout(path):
     if not samples:
         raise ValueError(f'Empty rollout file: {path}')
     return {
-        'Mean reward (GSM8K accuracy)': reward_sum / samples,
+        'Mean reward (answer accuracy)': reward_sum / samples,
         'Groups with mixed rewards (fraction)': sum(len(values) > 1 for values in groups.values()) / len(groups),
         'Mean response length (tokens)': tokens / samples,
         'Truncated responses (fraction)': truncated / samples,

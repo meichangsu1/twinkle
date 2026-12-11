@@ -35,10 +35,11 @@ from twinkle.data_format import SamplingParams, ground_truth
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import TransformersModel
 from twinkle.model.transformers.weight_converters.deepseek_v4 import ATTENTION_ADAPTER_MODULES
-from twinkle.preprocessor.llm import GSM8KProcessor
+from twinkle.preprocessor.llm import DAPOMathProcessor, GSM8KProcessor
 from twinkle.processor.trajectory import pad_actor_rows, response_positions
-from twinkle.reward import GSM8KAccuracyReward
+from twinkle.reward import DAPOMathAccuracyReward, GSM8KAccuracyReward
 from twinkle.sampler import vLLMSampler
+from twinkle.template.deepseek_v4 import DeepseekV4Template
 
 
 def validate_snapshot(path, actor_ep=1):
@@ -146,7 +147,7 @@ def build_actor(model_id, actor_mesh, template, args):
     actor.set_optimizer('AdamW', lr=1e-5, foreach=False)
     actor.set_loss('GRPOLoss', beta=0.0)
     actor.set_processor('InputProcessor', padding_free=False)
-    actor.set_template(template, model_id=model_id, enable_thinking=False)
+    actor.set_template(template, model_id=model_id, enable_thinking=False, max_length=args.max_model_len)
     return actor
 
 
@@ -164,9 +165,8 @@ def sync_initial_weights(manager, sampler, *, colocate, resumed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model-dir', type=Path, required=True)
-    parser.add_argument('--dataset-path', type=Path,
-                        help='Local GSM8K training data (e.g. train.jsonl or train.parquet) with question and answer '
-                             'columns. Defaults to the ModelScope GSM8K train split.')
+    parser.add_argument('--dataset-format', choices=['gsm8k', 'dapo-math'], default='gsm8k')
+    parser.add_argument('--dataset-path', type=Path, help='Local training JSONL or parquet matching --dataset-format.')
     parser.add_argument('--npus', type=int, required=True)
     parser.add_argument('--npus-per-node', type=int, required=True)
     parser.add_argument('--mode', choices=['colocate', 'standalone'], default='colocate',
@@ -194,6 +194,9 @@ def main():
                              'Use actor NPUs / group-size for one training sequence per actor rank.')
     parser.add_argument('--max-new-tokens', type=int, default=1024,
                         help='Maximum generated tokens per response (use 64 for a short smoke test).')
+    parser.add_argument('--max-prompt-tokens', type=int,
+                        help='Cap the templated prompt in tokens (left truncation). Context size is this cap plus '
+                             '--max-new-tokens. If omitted, use the original 2048-token context.')
     parser.add_argument('--output-dir', default='output/dsv4-grpo',
                         help='Save checkpoints, scored rollouts, and per-update metrics here.')
     args = parser.parse_args()
@@ -214,9 +217,14 @@ def main():
         parser.error('rollout-memory-utilization must be in (0, 1].')
     if args.actor_ep < 1 or actor_npus % args.actor_ep:
         parser.error('actor-ep must be positive and divide npus.')
-    if not 1 <= args.max_new_tokens < 2048:
-        parser.error('max-new-tokens must be positive and leave room for the prompt in the 2048-token context.')
+    if args.max_prompt_tokens is not None and args.max_prompt_tokens < 1:
+        parser.error('max-prompt-tokens must be positive.')
+    args.max_model_len = 2048 if args.max_prompt_tokens is None else args.max_prompt_tokens + args.max_new_tokens
+    if not 1 <= args.max_new_tokens < args.max_model_len:
+        parser.error('max-new-tokens must be positive and leave room for the prompt; set --max-prompt-tokens.')
     if args.dataset_path is None:
+        if args.dataset_format == 'dapo-math':
+            parser.error('Pass --dataset-path pointing to the local DAPO-Math-17k parquet or JSONL.')
         dataset_meta = DatasetMeta('ms://modelscope/gsm8k', subset_name='main', split='train')
     else:
         dataset_path = args.dataset_path.expanduser().resolve()
@@ -232,14 +240,22 @@ def main():
               DeviceGroup('rollout', rollout_ranks, 'NPU', shared=colocate, gpus_per_worker=replica_npus)]
     twinkle.initialize(mode='ray', groups=groups, nproc_per_node=args.npus_per_node, lazy_collect=False)
     template = 'DeepseekV4Template'
+    # Encode the prefix with its own budget; the sampler appends the completion using the full context budget.
+    prompt_template = (DeepseekV4Template(model_id, max_length=args.max_prompt_tokens,
+                                          truncation_strategy='left', enable_thinking=False)
+                       if args.max_prompt_tokens is not None else None)
     actor_mesh = DeviceMesh.from_sizes(fsdp_size=actor_npus, ep_size=args.actor_ep, device_type='npu')
     replicas = len(rollout_ranks) // replica_npus
     rollout_mesh = DeviceMesh.from_sizes(dp_size=replicas, device_type='npu')
     dataset = Dataset(dataset_meta)
     if not len(dataset):
         raise ValueError('The training dataset is empty.')
-    dataset.map(GSM8KProcessor())
-    reward = GSM8KAccuracyReward()
+    if args.dataset_format == 'dapo-math':
+        dataset.map(DAPOMathProcessor())
+        reward = DAPOMathAccuracyReward()
+    else:
+        dataset.map(GSM8KProcessor())
+        reward = GSM8KAccuracyReward()
     advantage = GRPOAdvantage(num_generations=args.group_size, scale_rewards='group')
     sampling = SamplingParams(max_tokens=args.max_new_tokens, num_samples=args.group_size, logprobs=1)
     logger = get_logger()
@@ -264,12 +280,12 @@ def main():
                                                enable_lora=True, max_loras=1, max_lora_rank=args.lora_rank,
                                                enable_mixed_moe_lora_format=True, enable_sleep_mode=colocate,
                                                gpu_memory_utilization=args.rollout_memory_utilization,
-                                               enforce_eager=True, max_model_len=2048, block_size=128,
+                                               enforce_eager=True, max_model_len=args.max_model_len, block_size=128,
                                                enable_prefix_caching=False,
                                                additional_config={'weight_nz_mode': 0, 'enable_fused_mc2': 0,
                                                                   'rl_config': {'enabled': True}}))
         resources.callback(sampler.close)
-        sampler.set_template(template, model_id=model_id, enable_thinking=False)
+        sampler.set_template(template, model_id=model_id, enable_thinking=False, max_length=args.max_model_len)
         manager = CheckpointEngineManager(model=actor, sampler=sampler, mode=args.mode, sleep_level=int(colocate))
         resources.callback(manager.close)
         manager.load_state_dict(progress.get('component_states', {}).get('publisher'))
@@ -279,6 +295,8 @@ def main():
         for step in range(progress.get('cur_step', 0), args.steps):
             step_start = perf_counter()
             prompts = [dataset[(consumed + i) % len(dataset)] for i in range(prompts_per_step)]
+            if prompt_template is not None:
+                prompts = [prompt_template.encode_prompt(prompt, backend='vllm') for prompt in prompts]
             logger.info('step=%d stage=rollout_sample published_version=%d', step + 1, version)
             sample_start = perf_counter()
             responses = sampler.sample(prompts, sampling)
