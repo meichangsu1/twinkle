@@ -500,7 +500,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         """All-gather one EP-sharded expert tensor back to the full expert set.
 
         ``local_experts`` is given for a PEFT ``ParamWrapper`` ``lora_B`` (see
-        :func:`_rank_major_lora_b_experts`): its columns are regrouped by expert before the
+        :func:`_collect_lora_b_expert_counts`): its columns are regrouped by expert before the
         ranks are concatenated, so the result is the layout PEFT uses without EP.
         """
         tensor = tensor.contiguous().to(Platform.get_local_device())
@@ -540,13 +540,13 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
-        rank_major = _rank_major_lora_b_experts(unwrapped) if ep_expert_names else {}
+        lora_b_expert_counts = _collect_lora_b_expert_counts(unwrapped) if ep_expert_names else {}
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
                 state_dict[name] = self._gather_ep_state_tensor(
-                    name, local_full, ep_group, ep_world_size, rank_major.get(name))
+                    name, local_full, ep_group, ep_world_size, lora_b_expert_counts.get(name))
             else:
                 state_dict[name] = local_full.cpu()
 
@@ -582,7 +582,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
 
         ep_group, ep_world_size = self._ep_gather_context()
         ep_expert_names = _detect_ep_expert_names(unwrapped) if ep_world_size > 1 else set()
-        rank_major = _rank_major_lora_b_experts(unwrapped) if ep_expert_names else {}
+        lora_b_expert_counts = _collect_lora_b_expert_counts(unwrapped) if ep_expert_names else {}
 
         for name, tensor in collect_local_state(unwrapped, include_buffers=True).items():
             if not key_belongs_to_adapter(name, adapter_name):
@@ -593,7 +593,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             local_full = torch_util.to_local_tensor(tensor)
             if name in ep_expert_names and ep_group is not None:
                 state_dict[name] = self._gather_ep_state_tensor(
-                    name, local_full, ep_group, ep_world_size, rank_major.get(name))
+                    name, local_full, ep_group, ep_world_size, lora_b_expert_counts.get(name))
             else:
                 state_dict[name] = local_full.cpu()
 
@@ -618,7 +618,7 @@ def _detect_ep_expert_names(model: nn.Module) -> Set[str]:
 def _ep_expert_state_dict_gather_dim(name: str) -> int:
     # PEFT ParamWrapper flattens expert LoRA tensors (A: [r*num_experts, in], B: [out, r*num_experts]).
     # A keeps each expert's rows together, so EP owns a contiguous block on dim 0. B is handled by
-    # _rank_major_lora_b_experts; dim 1 only remains for a lora_B that is not a ParamWrapper's.
+    # _collect_lora_b_expert_counts; dim 1 only remains for a lora_B that is not a ParamWrapper's.
     if '_twinkle_lora_' in name:
         return 0
     if 'lora_B' in name:
@@ -626,14 +626,14 @@ def _ep_expert_state_dict_gather_dim(name: str) -> int:
     return 0
 
 
-def _rank_major_lora_b_experts(model: nn.Module) -> Dict[str, int]:
+def _collect_lora_b_expert_counts(model: nn.Module) -> Dict[str, int]:
     """{state key: EP-local expert count} for every PEFT ``ParamWrapper`` ``lora_B`` on EP experts.
 
     ``ParamWrapper`` reads ``lora_B`` as ``[out, r, E]``: column ``j * E + e`` holds rank ``j`` of
     expert ``e``. An EP rank's columns are therefore not a contiguous block of the full tensor;
     gathering and splitting go through the ``[out, r, E]`` view and act on the expert axis.
     """
-    names = {}
+    counts = {}
     for fqn, module in model.named_modules():
         if not getattr(module, '_ep_patched', False):
             continue
@@ -648,8 +648,8 @@ def _rank_major_lora_b_experts(model: nn.Module) -> Dict[str, int]:
             wrapper_prefix = f'{wrapper_name}.lora_B.' if wrapper_name else 'lora_B.'
             for pname, _ in experts.named_parameters():
                 if pname.startswith(wrapper_prefix):
-                    names[experts_prefix + pname] = int(module._ep_experts_per_rank)
-    return names
+                    counts[experts_prefix + pname] = int(module._ep_experts_per_rank)
+    return counts
 
 
 def _narrow_ep_expert_tensor(value: torch.Tensor, shard_dim: int, ep_rank: int, ep_world_size: int,
@@ -1086,7 +1086,7 @@ def _split_for_ep_pre_distribute(model, model_key: str, value: torch.Tensor, ep_
     if not matched:
         return value
     return _narrow_ep_expert_tensor(value, _ep_expert_state_dict_gather_dim(model_key), ep_rank, ep_world_size,
-                                    _rank_major_lora_b_experts(model).get(model_key))
+                                    _collect_lora_b_expert_counts(model).get(model_key))
 
 
 def _has_param_wrapper_without_base_weight(model) -> bool:
@@ -1164,7 +1164,7 @@ def _broadcast_sharded_state_dict(
     rank_to_ep_rank = rank_to_ep_rank or {}
     adapter_source_sd = adapter_source_sd or {}
     adapter_full_sd = adapter_full_sd or {}
-    rank_major_lora_b = _rank_major_lora_b_experts(model) if expert_shard_specs else {}
+    lora_b_expert_counts = _collect_lora_b_expert_counts(model) if expert_shard_specs else {}
     source_metadata = None
     source_keys = None
     adapter_metadata = None
@@ -1242,7 +1242,7 @@ def _broadcast_sharded_state_dict(
             local_tensor,
             shard_dim=shard_dim,
             shard_size=local_dim,
-            local_experts=rank_major_lora_b.get(param_name),
+            local_experts=lora_b_expert_counts.get(param_name),
             source_rank=0,
             target_ranks=range(world_size),
         )
