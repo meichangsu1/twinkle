@@ -16,6 +16,7 @@ For live curves, pass --tensorboard and run:
 """
 import argparse
 import json
+import re
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,7 +29,7 @@ import twinkle
 from twinkle import DeviceGroup, DeviceMesh, get_logger
 from twinkle.advantage import GRPOAdvantage
 from twinkle.checkpoint_engine import CheckpointEngineManager
-from twinkle.data_format import SamplingParams, ground_truth
+from twinkle.data_format import SamplingParams, ground_truth, last_assistant_text
 from twinkle.dataset import Dataset, DatasetMeta
 from twinkle.model import TransformersModel
 from twinkle.model.transformers.weight_converters.deepseek_v4 import ATTENTION_ADAPTER_MODULES
@@ -129,6 +130,51 @@ def save_rollouts(output_dir, step, policy_version, rows):
     return path
 
 
+def load_aime_validation(path):
+    """Read question text and integer answers once on the driver."""
+    problems = Dataset(DatasetMeta(dataset_id=str(path))).dataset
+    columns = {name.lower(): name for name in problems.column_names}
+    if not {'problem', 'answer'} <= columns.keys():
+        raise ValueError(f'{path} must contain Problem and Answer columns; found {problems.column_names}.')
+    if not len(problems):
+        raise ValueError(f'The AIME validation file is empty: {path}')
+
+    examples = []
+    for i, row in enumerate(problems.select_columns([columns['problem'], columns['answer']])):
+        problem = row[columns['problem']]
+        answer = str(row[columns['answer']]).strip()
+        if not isinstance(problem, str) or not problem.strip() or not re.fullmatch(r'[0-9]{1,3}', answer):
+            raise ValueError(f'Invalid AIME problem or integer answer in {path} at row {i}.')
+        prompt = {'messages': [{'role': 'user', 'content': problem + '\n\nPut your final answer in \\boxed{}.'}]}
+        examples.append((prompt, int(answer)))
+    return examples
+
+
+def evaluate_aime(sampler, examples, *, batch_size, max_tokens, prompt_template):
+    """Greedy accuracy over the full held-out file with the currently published adapter."""
+    sampling = SamplingParams(temperature=0.0, num_samples=1, max_tokens=max_tokens)
+    correct = 0
+    for start in range(0, len(examples), batch_size):
+        batch = examples[start:start + batch_size]
+        prompts = [prompt for prompt, _ in batch]
+        if prompt_template is not None:
+            prompts = [prompt_template.encode_prompt(prompt, backend='vllm') for prompt in prompts]
+        responses = sampler.sample(prompts, sampling)
+        if len(responses) != len(batch):
+            raise RuntimeError('Missing AIME validation responses.')
+        for response, (_, expected) in zip(responses, batch, strict=True):
+            if len(response.sequences) != 1:
+                raise RuntimeError('Expected one response per AIME validation problem.')
+            sequence = response.sequences[0]
+            if sequence.stop_reason not in ('stop', 'length') or sequence.new_input_feature is None:
+                raise RuntimeError(f'AIME validation generation failed ({sequence.stop_reason}).')
+            text = last_assistant_text(sequence.new_input_feature).strip()
+            answer = DAPOMathAccuracyReward.extract_answer(text) or text
+            if re.fullmatch(r'[0-9]{1,3}', answer) and int(answer) == expected:
+                correct += 1
+    return {'correct': correct, 'total': len(examples), 'accuracy': correct / len(examples)}
+
+
 def write_tensorboard_step(writer, record, rows, rewards):
     step = record['step']
     for key, value in record['actor'].items():
@@ -147,6 +193,8 @@ def write_tensorboard_step(writer, record, rows, rewards):
     writer.add_scalar('rollout/truncated_fraction', sum(row['stop_reason'] == 'length' for row in rows) / len(rows), step)
     for phase in ('sample', 'train', 'sync', 'step'):
         writer.add_scalar(f'time/{phase}_seconds', record[f'{phase}_seconds'], step)
+    if 'validation' in record:
+        writer.add_scalar('validation/aime_2024_accuracy', record['validation']['accuracy'], step)
     writer.flush()
 
 
@@ -184,6 +232,9 @@ def main():
     parser.add_argument('--model-dir', type=Path, required=True)
     parser.add_argument('--dataset-format', choices=['gsm8k', 'dapo-math'], default='gsm8k')
     parser.add_argument('--dataset-path', type=Path, help='Local training JSONL or parquet matching --dataset-format.')
+    parser.add_argument('--validation-dataset-path', type=Path,
+                        help='Local aime_2024_problems.parquet. Supply it to enable validation after weight sync.')
+    parser.add_argument('--validation-every', type=int, default=10, help='Validate every N optimizer steps (default 10).')
     parser.add_argument('--npus', type=int, required=True)
     parser.add_argument('--npus-per-node', type=int, required=True)
     parser.add_argument('--mode', choices=['colocate', 'standalone'], default='colocate',
@@ -215,6 +266,16 @@ def main():
     parser.add_argument('--output-dir', default='output/dsv4-grpo',
                         help='Save checkpoints, scored rollouts, and per-update metrics here.')
     args = parser.parse_args()
+    if args.validation_every < 1:
+        parser.error('--validation-every must be positive.')
+    validation = None
+    if args.validation_dataset_path is not None:
+        validation_path = args.validation_dataset_path.expanduser().resolve()
+        if not validation_path.is_file():
+            parser.error(f'Local validation file not found: {validation_path}')
+        if args.dataset_path is not None and validation_path == args.dataset_path.expanduser().resolve():
+            parser.error('Training and validation require separate dataset files.')
+        validation = load_aime_validation(validation_path)
     colocate = args.mode == 'colocate'
     if not colocate and (args.npus_per_node < 1 or args.npus % (2 * args.npus_per_node)):
         parser.error('Standalone requires equal whole-node allocations for actor and rollout.')
@@ -352,7 +413,14 @@ def main():
             metrics_dir = Path(args.output_dir) / 'metrics'
             metrics_dir.mkdir(parents=True, exist_ok=True)
             record = dict(step=step + 1, actor=actor_metrics, sample_seconds=sample_seconds,
-                          train_seconds=train_seconds, sync_seconds=sync_seconds, step_seconds=perf_counter() - step_start)
+                          train_seconds=train_seconds, sync_seconds=sync_seconds)
+            if validation is not None and (step + 1) % args.validation_every == 0:
+                scores = evaluate_aime(sampler, validation, batch_size=prompts_per_step,
+                                       max_tokens=args.max_new_tokens, prompt_template=prompt_template)
+                record['validation'] = dict(dataset='aime_2024', policy_version=version, **scores)
+                logger.info('step=%d AIME 2024 validation accuracy=%.4f (%d/%d) published_version=%d',
+                            step + 1, scores['accuracy'], scores['correct'], scores['total'], version)
+            record['step_seconds'] = perf_counter() - step_start
             with TemporaryDirectory(dir=metrics_dir) as tmp:
                 pending = Path(tmp) / f'step-{step + 1}.json'
                 pending.write_text(json.dumps(record), encoding='utf-8')

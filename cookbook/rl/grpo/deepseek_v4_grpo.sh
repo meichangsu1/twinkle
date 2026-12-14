@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run once on the head of a four-node Ray cluster (16 Ascend NPUs per node).
+# To validate every 10 steps in either mode, pass the local held-out file:
+#   bash cookbook/rl/grpo/deepseek_v4_grpo.sh colocate --validation-dataset-path /shared/aime_2024_problems.parquet
 # To test a restart, use the same mode and shared output root for both invocations:
 #   bash cookbook/rl/grpo/deepseek_v4_grpo.sh colocate --steps 10
 #   bash cookbook/rl/grpo/deepseek_v4_grpo.sh colocate --resume "$OUTPUT_ROOT/colocate/step-10"
