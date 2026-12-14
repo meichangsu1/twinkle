@@ -150,8 +150,8 @@ def load_aime_validation(path):
     return examples
 
 
-def evaluate_aime(sampler, examples, *, batch_size, max_tokens, prompt_template):
-    """Greedy accuracy over the full held-out file with the currently published adapter."""
+def evaluate_aime(sampler, examples, *, batch_size, max_tokens, prompt_template, use_base_model=False):
+    """Greedy accuracy on the same held-out prompts for the base model and the published adapter."""
     sampling = SamplingParams(temperature=0.0, num_samples=1, max_tokens=max_tokens)
     correct = 0
     for start in range(0, len(examples), batch_size):
@@ -159,7 +159,7 @@ def evaluate_aime(sampler, examples, *, batch_size, max_tokens, prompt_template)
         prompts = [prompt for prompt, _ in batch]
         if prompt_template is not None:
             prompts = [prompt_template.encode_prompt(prompt, backend='vllm') for prompt in prompts]
-        responses = sampler.sample(prompts, sampling)
+        responses = sampler.sample(prompts, sampling, use_base_model=use_base_model)
         if len(responses) != len(batch):
             raise RuntimeError('Missing AIME validation responses.')
         for response, (_, expected) in zip(responses, batch, strict=True):
@@ -173,6 +173,14 @@ def evaluate_aime(sampler, examples, *, batch_size, max_tokens, prompt_template)
             if re.fullmatch(r'[0-9]{1,3}', answer) and int(answer) == expected:
                 correct += 1
     return {'correct': correct, 'total': len(examples), 'accuracy': correct / len(examples)}
+
+
+def write_metrics(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp) / path.name
+        pending.write_text(json.dumps(record), encoding='utf-8')
+        pending.replace(path)
 
 
 def write_tensorboard_step(writer, record, rows, rewards):
@@ -195,6 +203,8 @@ def write_tensorboard_step(writer, record, rows, rewards):
         writer.add_scalar(f'time/{phase}_seconds', record[f'{phase}_seconds'], step)
     if 'validation' in record:
         writer.add_scalar('validation/aime_2024_accuracy', record['validation']['accuracy'], step)
+        if 'base_accuracy' in record['validation']:
+            writer.add_scalar('validation/aime_2024_base_accuracy', record['validation']['base_accuracy'], step)
     writer.flush()
 
 
@@ -233,7 +243,8 @@ def main():
     parser.add_argument('--dataset-format', choices=['gsm8k', 'dapo-math'], default='gsm8k')
     parser.add_argument('--dataset-path', type=Path, help='Local training JSONL or parquet matching --dataset-format.')
     parser.add_argument('--validation-dataset-path', type=Path,
-                        help='Local aime_2024_problems.parquet. Supply it to enable validation after weight sync.')
+                        help='Local aime_2024_problems.parquet for periodic LoRA validation. '
+                             'On resume, also evaluate the base model once before the next training step.')
     parser.add_argument('--validation-every', type=int, default=10, help='Validate every N optimizer steps (default 10).')
     parser.add_argument('--npus', type=int, required=True)
     parser.add_argument('--npus-per-node', type=int, required=True)
@@ -341,11 +352,12 @@ def main():
         actor = build_actor(model_id, actor_mesh, template, args)
         resources.callback(actor.close)
         progress = (actor.resume_from_checkpoint(str(args.resume), adapter_name='default') if args.resume else {})
+        start_step = progress.get('cur_step', 0)
         writer = None
         if args.tensorboard:
             from torch.utils.tensorboard import SummaryWriter
             writer = resources.enter_context(SummaryWriter(
-                log_dir=str(Path(args.output_dir) / 'tensorboard'), purge_step=progress.get('cur_step', 0) + 1))
+                log_dir=str(Path(args.output_dir) / 'tensorboard'), purge_step=start_step + 1))
         if colocate:
             actor.offload_to_cpu()
         sampler = vLLMSampler(model_id=model_id, device_mesh=rollout_mesh, remote_group='rollout',
@@ -368,7 +380,21 @@ def main():
         sync_initial_weights(manager, sampler, colocate=colocate, resumed=args.resume is not None)
         version = manager.version()
         consumed = progress.get('consumed_train_samples', 0)
-        for step in range(progress.get('cur_step', 0), args.steps):
+        metrics_dir = Path(args.output_dir) / 'metrics'
+        eval_kwargs = dict(batch_size=prompts_per_step, max_tokens=args.max_new_tokens, prompt_template=prompt_template)
+        base_scores = None
+        if args.resume is not None and validation is not None:
+            logger.info('resume_step=%d stage=base_validation', start_step)
+            base_scores = evaluate_aime(sampler, validation, use_base_model=True, **eval_kwargs)
+            write_metrics(metrics_dir / f'aime_2024_base-step-{start_step}.json',
+                          dict(policy='base', resume_step=start_step, dataset='aime_2024', model_dir=model_id,
+                               dataset_path=str(validation_path), **base_scores))
+            if writer is not None:
+                writer.add_scalar('validation/aime_2024_base_accuracy', base_scores['accuracy'], start_step)
+                writer.flush()
+            logger.info('resume_step=%d AIME 2024 base accuracy=%.4f (%d/%d)', start_step, base_scores['accuracy'],
+                        base_scores['correct'], base_scores['total'])
+        for step in range(start_step, args.steps):
             step_start = perf_counter()
             prompts = [dataset[(consumed + i) % len(dataset)] for i in range(prompts_per_step)]
             if prompt_template is not None:
@@ -410,21 +436,17 @@ def main():
             manager.sync_weights(merge_and_sync=False)
             sync_seconds = perf_counter() - sync_start
             version = manager.version()
-            metrics_dir = Path(args.output_dir) / 'metrics'
-            metrics_dir.mkdir(parents=True, exist_ok=True)
             record = dict(step=step + 1, actor=actor_metrics, sample_seconds=sample_seconds,
                           train_seconds=train_seconds, sync_seconds=sync_seconds)
             if validation is not None and (step + 1) % args.validation_every == 0:
-                scores = evaluate_aime(sampler, validation, batch_size=prompts_per_step,
-                                       max_tokens=args.max_new_tokens, prompt_template=prompt_template)
+                scores = evaluate_aime(sampler, validation, **eval_kwargs)
                 record['validation'] = dict(dataset='aime_2024', policy_version=version, **scores)
+                if base_scores is not None:
+                    record['validation']['base_accuracy'] = base_scores['accuracy']
                 logger.info('step=%d AIME 2024 validation accuracy=%.4f (%d/%d) published_version=%d',
                             step + 1, scores['accuracy'], scores['correct'], scores['total'], version)
             record['step_seconds'] = perf_counter() - step_start
-            with TemporaryDirectory(dir=metrics_dir) as tmp:
-                pending = Path(tmp) / f'step-{step + 1}.json'
-                pending.write_text(json.dumps(record), encoding='utf-8')
-                pending.replace(metrics_dir / pending.name)
+            write_metrics(metrics_dir / f'step-{step + 1}.json', record)
             if writer is not None:
                 write_tensorboard_step(writer, record, rows, rewards)
             logger.info('step=%s published_version=%s accuracy=%.4f', step + 1, version,

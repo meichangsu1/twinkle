@@ -5,7 +5,9 @@
 # To test a restart, use the same mode and shared output root for both invocations:
 #   bash cookbook/rl/grpo/deepseek_v4_grpo.sh colocate --steps 10
 #   bash cookbook/rl/grpo/deepseek_v4_grpo.sh colocate --resume "$OUTPUT_ROOT/colocate/step-10"
-# The resumed run starts sampling at step 11 and finishes at step 100.
+# With a validation file, resume also scores the base once before the next training step:
+#   bash cookbook/rl/grpo/deepseek_v4_grpo.sh colocate --resume "$OUTPUT_ROOT/colocate/step-100" \
+#       --steps 200 --validation-dataset-path /shared/aime_2024_problems.parquet
 set -euo pipefail
 
 case "${1:-}" in
