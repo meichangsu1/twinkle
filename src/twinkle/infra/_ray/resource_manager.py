@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import json
 import math
 import os
 from typing import Dict, List, Optional
@@ -8,6 +9,19 @@ from twinkle import DeviceGroup, Platform
 from twinkle.utils import get_logger
 
 logger = get_logger()
+
+AUXILIARY_LABEL_SELECTOR_ENV = 'TWINKLE_RAY_AUX_LABEL_SELECTOR'
+
+
+def auxiliary_label_selector() -> dict[str, str]:
+    """Selector for the registry and CPU bundles created by this runtime."""
+    return json.loads(os.environ.get(AUXILIARY_LABEL_SELECTOR_ENV, '{}'))
+
+
+def matches_node_selector(node: dict, selector: dict[str, str]) -> bool:
+    """Use Ray's own selector semantics when checking candidate nodes."""
+    from ray._raylet import node_labels_match_selector
+    return node_labels_match_selector(node['Labels'], selector)
 
 
 def _allocation_address() -> str:
@@ -170,6 +184,7 @@ class ResourceManager:
         alive_nodes = [node for node in ray.nodes() if node.get('Alive', True)]
         self.nodes = []
         self.cpu_nodes = []
+        cpu_selector = auxiliary_label_selector() if cpu_proc_count else {}
         for node in alive_nodes:
             resource = node['Resources']
             if device_type != 'CPU':
@@ -178,6 +193,8 @@ class ResourceManager:
                     self.nodes.append(node)
             node_cpu = int(resource.get('CPU', 0))
             if 0 < cpu_workers_per_bundle <= _cpu_placement_group_cap(node_cpu):
+                if cpu_selector and not matches_node_selector(node, cpu_selector):
+                    continue
                 self.cpu_nodes.append(node)
 
         if device_type == 'CPU':
@@ -247,7 +264,8 @@ class ResourceManager:
             self.cpu_node_map[i] = (node_idx, 1)
 
         self.placement_groups = [ray.util.placement_group([bundle]) for bundle in bundles]
-        self.cpu_placement_groups = [ray.util.placement_group([bundle]) for bundle in cpu_bundles]
+        cpu_options = {'bundle_label_selector': [cpu_selector]} if cpu_selector else {}
+        self.cpu_placement_groups = [ray.util.placement_group([bundle], **cpu_options) for bundle in cpu_bundles]
         if self.placement_groups:
             ray.get([pg.ready() for pg in self.placement_groups])
         if self.cpu_placement_groups:

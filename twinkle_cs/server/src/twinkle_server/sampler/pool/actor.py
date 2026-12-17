@@ -41,7 +41,7 @@ def create_controller_actor():
     return SamplerControllerActor
 
 
-def create_sampler_controller(spec, namespace, budgets, env, *, base_model):
+def create_sampler_controller(spec, namespace, budgets, env, *, base_model, control_label_selector=None):
     """Driver-only composition. Each compute instance owns its external allocation."""
     from .controller import sampler_controller_name, sampling_pool_id
 
@@ -57,10 +57,13 @@ def create_sampler_controller(spec, namespace, budgets, env, *, base_model):
     name = sampler_controller_name(namespace, pool_id)
     # Detached so the controller outlives a --detach driver job: a named non-detached
     # actor dies with its owner, and get_actor handles cannot keep it alive.
-    controller = (
-        create_controller_actor().options(name=name, namespace=namespace, lifetime='detached',
-                                          runtime_env=runtime_env).remote(spec.args.model_dump(), namespace, pool_id,
-                                                                          options, budgets, base_model))
+    controller = create_controller_actor().options(
+        name=name,
+        namespace=namespace,
+        lifetime='detached',
+        label_selector=control_label_selector or None,
+        runtime_env=runtime_env,
+    ).remote(spec.args.model_dump(), namespace, pool_id, options, budgets, base_model)
     return controller, options, pool_id
 
 

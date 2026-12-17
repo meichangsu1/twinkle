@@ -50,8 +50,8 @@ def _capture_builder(monkeypatch, build_callable, *args, **kwargs) -> _CaptureRe
     capturing the FastAPI app and deployment name without touching a live cluster."""
     result = _CaptureResult()
 
-    def fake_ingress(app):
-        result.app = app
+    def fake_ingress(app_factory):
+        result.app = app_factory()
 
         def _decorate(cls):
             return cls

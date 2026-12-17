@@ -49,7 +49,7 @@ class SamplerDriver:
         )
         instance.application = allocation.name
         instance.devices = list(allocation.devices)
-        options = self.runtime.deployment_options(self.options, allocation.name)
+        options = self.runtime.deployment_options(self.options, allocation.name, node_id=allocation.node_id)
         values = self.args.model_dump(exclude={
             'min_replicas', 'max_replicas', 'idle_timeout_s', 'target_ongoing_requests', 'queue_config', 'node_selector'
         })

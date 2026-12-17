@@ -23,6 +23,8 @@ class ServerConfig(BaseModel):
 
     ray_namespace: str | None = None
     proxy_location: str | None = None
+    control_label_selector: dict[str, str] = Field(
+        default_factory=dict, description='Ray node labels required by long-lived control actors and CPU processors.')
     trust_remote_code: bool | None = Field(
         default=None, description='Set TWINKLE_TRUST_REMOTE_CODE for the launcher and default Ray worker environment.')
     http_options: HttpOptions = Field(default_factory=HttpOptions)

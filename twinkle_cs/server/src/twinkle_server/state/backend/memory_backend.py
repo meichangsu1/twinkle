@@ -6,6 +6,7 @@ import ray
 import time
 from collections.abc import Callable
 from fnmatch import fnmatch
+from twinkle_server.config.env_propagation import control_label_selector
 from typing import Any
 
 from .base import StateBackend
@@ -169,6 +170,7 @@ class RayActorBackend(StateBackend):
                         name=name,
                         namespace=namespace,
                         lifetime='detached',
+                        label_selector=control_label_selector() or None,
                         max_restarts=-1 if namespace else 0,
                         max_task_retries=0).remote()
                 except ValueError:

@@ -1,0 +1,33 @@
+proxy_location: HeadOnly
+control_label_selector: {twinkle.io/role: control}
+http_options: {host: 0.0.0.0, port: 8000}
+
+# For this single-service example, state is lost on head restart.
+persistence: {mode: memory}
+resources:
+  allocation_timeout_s: 120
+  startup_timeout_s: 1800
+
+applications:
+  - name: server
+    route_prefix: /api/v1
+    import_path: server
+    args:
+      api_key: "${oc.env:TWINKLE_API_KEY}"
+    deployments:
+      - name: GatewayServer
+        ray_actor_options: {num_cpus: 0.1}
+
+  - name: models-Qwen3.5-4B
+    route_prefix: /api/v1/model/Qwen/Qwen3.5-4B
+    import_path: model
+    args:
+      backend: transformers
+      model_id: /mnt/twinkle/models/Qwen3.5-4B
+      train_mode: lora
+      min_replicas: 0
+      max_loras: 1
+      node_selector: {twinkle.io/pool: trainer-1x}
+      nproc_per_node: 1
+      device_group: {name: model, ranks: 1, device_type: cuda}
+      device_mesh: {device_type: cuda, dp_size: 1}

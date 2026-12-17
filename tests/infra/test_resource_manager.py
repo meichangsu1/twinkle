@@ -74,6 +74,26 @@ def test_cpu_placement_respects_worker_demand_and_node_budget(monkeypatch, node_
         assert len(manager.get_group('numeric')) == workers
 
 
+def test_cpu_group_sizing_and_placement_only_use_control_nodes(monkeypatch):
+    import ray
+    from unittest.mock import Mock
+
+    monkeypatch.setenv('TWINKLE_RAY_AUX_LABEL_SELECTOR', '{"role": "control"}')
+    monkeypatch.setenv('TWINKLE_CPU_PG_CPUS_PER_PROC', '4')
+    monkeypatch.setattr(ray, 'nodes', lambda: [
+        {'NodeID': 'worker', 'Labels': {'role': 'worker'}, 'Resources': {'CPU': 32, 'GPU': 1}},
+        {'NodeID': 'head', 'Labels': {'role': 'control'}, 'Resources': {'CPU': 4}},
+    ])
+    monkeypatch.setattr(ray, 'get', lambda value: value)
+    monkeypatch.setattr(ray, 'get_runtime_context', lambda: SimpleNamespace(gcs_address='test-gcs'))
+    placement = Mock()
+    monkeypatch.setattr(ray.util, 'placement_group', placement)
+    monkeypatch.setattr(ResourceManager, '_publish_addresses', _stub_publish_addresses)
+    group = DeviceGroup(name='processor', ranks=1, device_type='CPU')
+    ResourceManager(nproc_per_node=1, ncpu_proc_per_node=1, groups=[group])
+    placement.assert_called_once_with([{'CPU': 1}], bundle_label_selector=[{'role': 'control'}])
+
+
 @pytest.mark.parametrize('device_type', ['NPU', 'GPU'])
 def test_worker_device_order_preserves_group_allocation(monkeypatch, device_type):
     import ray

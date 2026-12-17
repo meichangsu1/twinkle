@@ -1,0 +1,43 @@
+# Start a fresh CPU head and Twinkle Server in the head Pod.
+#   ray start --head --port=6379 --num-gpus=0 --num-cpus=8 --labels="twinkle.io/role=control"
+#   RAY_ADDRESS=127.0.0.1:6379 twinkle-server launch -c cookbook/client/server/transformer/server_config_elastic.yaml
+#   curl -f http://127.0.0.1:8000/api/v1/twinkle/healthz/deep
+# The example listens on loopback. Configure authentication before exposing the API.
+#
+# Worker Pod with 8 CPUs, 1 GPU, HEAD_SVC set to the head Service and POD_UID from metadata.uid
+#   ray start --address="$HEAD_SVC:6379" --num-gpus=1 --num-cpus=8 --block \
+#     --labels="twinkle.io/pool=trainer-1x,twinkle.io/pod-uid=$POD_UID"
+# The platform must wait for a worker with twinkle.io/pool=trainer-1x to join
+# before dispatching a training job. Only the head carries the control role.
+proxy_location: HeadOnly
+control_label_selector: {twinkle.io/role: control}
+http_options: {host: 127.0.0.1, port: 8000}
+
+# Use Redis when sessions need to survive a head restart.
+persistence: {mode: memory}
+resources:
+  allocation_timeout_s: 120
+  startup_timeout_s: 1800
+
+applications:
+  - name: server
+    route_prefix: /api/v1
+    import_path: server
+    deployments:
+      - name: GatewayServer
+        ray_actor_options: {num_cpus: 0.1}
+
+  - name: models-Qwen3.5-4B
+    route_prefix: /api/v1/model/Qwen/Qwen3.5-4B
+    import_path: model
+    args:
+      backend: transformers
+      model_id: ms://Qwen/Qwen3.5-4B
+      train_mode: lora
+      node_selector: {twinkle.io/pool: trainer-1x}
+      min_replicas: 0
+      # No Twinkle upper bound. The platform limits the number of worker Pods.
+      max_loras: 1
+      nproc_per_node: 1
+      device_group: {name: model, ranks: 1, device_type: cuda}
+      device_mesh: {device_type: cuda, dp_size: 1}

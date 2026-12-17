@@ -7,14 +7,28 @@ import logging
 import os
 import time
 from copy import deepcopy
-from twinkle_server.config.env_propagation import build_worker_env_vars
+from twinkle_server.config.env_propagation import build_worker_env_vars, control_label_selector
 from twinkle_server.exceptions import ResourceReleaseError
 
 from twinkle.infra import _torch_setup
+from twinkle.infra._ray.resource_manager import AUXILIARY_LABEL_SELECTOR_ENV
 from .allocation import DevicePool
 from .instances import InstanceLifecycle
 
 logger = logging.getLogger(__name__.replace('twinkle_server', 'twinkle.server', 1))
+
+
+def constrain_deployment(options: dict, selector: dict[str, str]) -> None:
+    """Keep the Serve replica and the resources it creates on the requested nodes."""
+    actor = options['ray_actor_options']
+    if options.get('placement_group_bundles') or actor.get('fallback_strategy'):
+        raise ValueError('Explicit Serve placement groups or fallback_strategy conflict with managed placement')
+    labels = dict(actor.get('label_selector') or {})
+    for key, value in selector.items():
+        if labels.setdefault(key, value) != value:
+            raise ValueError(f'Conflicting Ray label selectors for {key}')
+    actor['label_selector'] = labels
+    actor['runtime_env']['env_vars'][AUXILIARY_LABEL_SELECTOR_ENV] = json.dumps(labels)
 
 
 class RayRuntime:
@@ -26,7 +40,7 @@ class RayRuntime:
         self.deployments = {}
         self.lifecycle = InstanceLifecycle('Ray deployment cleanup')
 
-    def deployment_options(self, options, name, env_vars=None):
+    def deployment_options(self, options, name, env_vars=None, *, node_id=None):
         options = deepcopy(options)
         options.pop('autoscaling_config', None)
         options['num_replicas'] = 1
@@ -43,6 +57,8 @@ class RayRuntime:
         env[torch_kwargs_key] = _torch_setup.to_env_value(json.loads(torch_kwargs) if torch_kwargs else None)
         env.update(TWINKLE_RAY_NAMESPACE=self.namespace, TWINKLE_RAY_REGISTRY_NAME=name + '-registry')
         runtime_env['env_vars'] = env
+        if node_id and control_label_selector():
+            constrain_deployment(options, {'ray.io/node-id': node_id})
         return options
 
     async def deploy(self, identity, name, app, route_prefix, cleanup):

@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: twinkle-head
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 900
+  selector:
+    matchLabels:
+      twinkle.io/service: qwen35-4b
+      twinkle.io/role: head
+  template:
+    metadata:
+      labels:
+        twinkle.io/service: qwen35-4b
+        twinkle.io/role: head
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 180
+      # Replace with the Kubernetes node label of your CPU pool.
+      nodeSelector:
+        twinkle.io/node-pool: cpu
+      containers:
+        - name: twinkle-head
+          image: twinkle-runtime
+          command: ["/usr/local/bin/twinkle-runtime", "head"]
+          args:
+            - "--node-ip-address=$(POD_IP)"
+            - "--port=6379"
+            - "--num-cpus=8"
+            - "--num-gpus=0"
+            - "--labels=twinkle.io/role=control"
+            - "--dashboard-host=127.0.0.1"
+            - "--object-store-memory=4294967296"
+            - "--disable-usage-stats"
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef: {fieldPath: status.podIP}
+            - name: RAY_ADDRESS
+              value: "$(POD_IP):6379"
+            # twinkle-runtime head waits for this initial topology before launching Serve.
+            - {name: TWINKLE_EXPECTED_RAY_NODES, value: "1"}
+            - {name: TWINKLE_EXPECTED_GPUS_PER_NODE, value: "0"}
+            - {name: TWINKLE_SERVER_CONFIG, value: /etc/twinkle/server_config.yaml}
+            - {name: TWINKLE_DEFAULT_SAVE_DIR, value: /mnt/twinkle/checkpoints}
+            - name: TWINKLE_API_KEY
+              valueFrom:
+                secretKeyRef: {name: twinkle-gateway, key: api-key}
+          ports:
+            - {name: gcs, containerPort: 6379}
+            - {name: http, containerPort: 8000}
+          resources:
+            requests: {cpu: "8", memory: 32Gi}
+            limits: {cpu: "8", memory: 32Gi}
+          startupProbe:
+            httpGet: {path: /api/v1/twinkle/healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 144
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /api/v1/twinkle/healthz/deep, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: config, mountPath: /etc/twinkle, readOnly: true}
+            - {name: shared, mountPath: /mnt/twinkle}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: config
+          configMap: {name: twinkle-config}
+        - name: shared
+          persistentVolumeClaim: {claimName: twinkle-shared}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}

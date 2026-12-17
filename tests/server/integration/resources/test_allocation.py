@@ -29,3 +29,9 @@ def test_sampler_uses_real_cpu_services_for_scaling_and_release():
     assert result.returncode == 0, result.stdout + result.stderr
     evidence = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"sizes":')]
     assert evidence == [{'sizes': [2, 4, 2], 'requests': 8, 'confirmed_release': True}]
+
+
+def test_control_plane_survives_a_worker_joining_and_leaving():
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name('control_placement_probe.py'))],
+                            capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr

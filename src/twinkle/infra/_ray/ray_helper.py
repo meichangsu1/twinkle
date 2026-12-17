@@ -3,11 +3,11 @@ import os
 import sys
 import threading
 import uuid
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type, TypeVar, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Type, TypeVar
 
 from twinkle import Platform, find_free_port, find_node_ip, get_logger, requires
 from .. import _torch_setup
-from .resource_manager import ResourceManager, _allocation_address
+from .resource_manager import ResourceManager, _allocation_address, auxiliary_label_selector
 
 # Exceptions meaning a dataclass field has no answer (ref scans leave it untouched); any other
 # exception is an accessor defect and must propagate, not hide the field behind a silent default.
@@ -361,6 +361,7 @@ class RayHelper:
                 RayHelper._registry = WorkerRegistry.options(
                     name=registry_name,
                     namespace=registry_namespace,
+                    label_selector=auxiliary_label_selector() or None,
                     lifetime='detached',
                     # Preserve Ray's default CPU policy outside managed instances.
                     num_cpus=0.01 if registry_namespace else None).remote()
@@ -869,7 +870,6 @@ class RayHelper:
                         placements: Optional[List[Dict[str, Any]]] = None,
                         **kwargs) -> List[T]:
         """Create one actor per placement of ``group`` (or per explicit ``placements``)."""
-        import ray
         from ray.runtime_env import RuntimeEnv
         from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 

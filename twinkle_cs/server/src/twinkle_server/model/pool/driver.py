@@ -78,7 +78,8 @@ class RayInstanceDriver:
         if 'hybrid' in kwargs:
             kwargs['hybrid'] = spec.config.hybrid
         kwargs['train_mode'] = 'hybrid' if kwargs.get('hybrid') else spec.mode
-        options = self.runtime.deployment_options(spec.deploy_options, name, spec.env_vars)
+        options = self.runtime.deployment_options(
+            spec.deploy_options, name, spec.env_vars, node_id=instance.node_id)
         actor_options = options['ray_actor_options']
         if (spec.backend == 'megatron' and kwargs['train_mode'] == 'lora' and instance.node_id
                 and not options.get('placement_group_bundles') and not actor_options.get('fallback_strategy')):

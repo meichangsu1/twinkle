@@ -228,9 +228,10 @@ def bind_deployment(
         bind_args: tuple = (),
         bind_kwargs: dict[str, Any] | None = None,
 ) -> Any:
-    """Run ``serve.ingress(app)(cls)`` → ``serve.deployment(name=...)`` →
-    ``.options(**deploy_options).bind(*bind_args, **bind_kwargs)``."""
-    ingress_cls = serve.ingress(app)(servable_cls)
+    """Bind the standalone FastAPI routes to a Serve replica."""
+    # Routes use get_servable(), so no class-based view rewrite is needed. That
+    # rewrite can also introduce an unpicklable router lock in newer FastAPI.
+    ingress_cls = serve.ingress(lambda: app)(servable_cls)
     deployment_cls = serve.deployment(name=deployment_name)(ingress_cls)
     return deployment_cls.options(**deploy_options).bind(*bind_args, **(bind_kwargs or {}))
 

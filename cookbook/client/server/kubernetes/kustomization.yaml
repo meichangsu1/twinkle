@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - network-policy.yaml
+  - services.yaml
+  - deployment.yaml
+  - worker-template.yaml
+
+configMapGenerator:
+  - name: twinkle-config
+    files:
+      - server_config.yaml
+
+# Replace these two values with one image built from this checkout for both roles.
+images:
+  - name: twinkle-runtime
+    newName: registry.example.com/twinkle-runtime
+    newTag: "v1"

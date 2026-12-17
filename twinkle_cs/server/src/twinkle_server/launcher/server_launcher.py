@@ -12,7 +12,8 @@ from pathlib import Path
 from twinkle_server.config import ServerConfig
 from twinkle_server.config.application_spec import ApplicationSpec
 from twinkle_server.config.env_propagation import (CHECKPOINT_SCRATCH_SAVE_RESERVE_ENV, CHECKPOINT_STORAGE_LIMIT_ENV,
-                                                   build_propagated_env_vars, build_worker_env_vars)
+                                                   CONTROL_LABEL_SELECTOR_ENV, build_propagated_env_vars,
+                                                   build_worker_env_vars)
 from typing import Any
 
 from twinkle import get_logger
@@ -317,6 +318,10 @@ class ServerLauncher:
         return resolve_builder(import_path, self._get_builders())
 
     def _configure_environment(self) -> None:
+        if self.config.control_label_selector:
+            os.environ[CONTROL_LABEL_SELECTOR_ENV] = json.dumps(self.config.control_label_selector)
+        else:
+            os.environ.pop(CONTROL_LABEL_SELECTOR_ENV, None)
         if self.config.trust_remote_code is not None:
             os.environ['TWINKLE_TRUST_REMOTE_CODE'] = '1' if self.config.trust_remote_code else '0'
         if any(app.import_path in ('server', 'model', 'sampler') for app in self.config.applications):
@@ -357,6 +362,13 @@ class ServerLauncher:
             return
         namespace = self.ray_namespace or self.config.ray_namespace or 'twinkle_cluster'
         ensure_ray_cluster(namespace=namespace, address=self.ray_address, persistent=self.persistent_cluster)
+        if self.config.control_label_selector:
+            import ray
+            from twinkle.infra._ray.resource_manager import matches_node_selector
+
+            selector = self.config.control_label_selector
+            if not any(node['Alive'] and matches_node_selector(node, selector) for node in ray.nodes()):
+                raise ValueError(f'No live Ray node matches control_label_selector={selector}')
         self._ray_initialized = True
 
     def _start_serve(self) -> None:
@@ -394,6 +406,9 @@ class ServerLauncher:
         actor = options.setdefault('ray_actor_options', {})
         runtime_env = actor.setdefault('runtime_env', {})
         runtime_env['env_vars'] = {**build_worker_env_vars(), **runtime_env.get('env_vars', {}), **(env or {})}
+        if self.config.control_label_selector:
+            from twinkle_server.resources.runtime import constrain_deployment
+            constrain_deployment(options, self.config.control_label_selector)
         return options
 
     def _gateway_arguments(self) -> dict[str, Any]:
@@ -438,10 +453,12 @@ class ServerLauncher:
                 self.config.resources.model_dump(),
                 build_worker_env_vars(),
                 base_model=base_model,
+                control_label_selector=self.config.control_label_selector,
             )
             self._sampler_controllers.append(controller)
             pending.append(controller.initialize.remote())
-            routers.append((app, pool_id, options, base_model))
+            # The driver keeps the original compute options. Only the router is permanent.
+            routers.append((app, pool_id, self._deployment_options(options), base_model))
 
         # Submit all warmups before waiting. One model's weight load must not delay starting another.
         ray.get(pending)
@@ -498,6 +515,7 @@ class ServerLauncher:
         config = self.config.training_config
         controller = TrainingControllerActor.options(
             name=controller_name(self.ray_namespace),
+            label_selector=self.config.control_label_selector or None,
             namespace=self.ray_namespace,
             runtime_env={
                 'env_vars': build_worker_env_vars()

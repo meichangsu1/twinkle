@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: twinkle-head
+spec:
+  type: ClusterIP
+  selector:
+    twinkle.io/service: qwen35-4b
+    twinkle.io/role: head
+  ports:
+    - {name: gcs, port: 6379, targetPort: gcs}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: twinkle-api
+spec:
+  type: ClusterIP
+  selector:
+    twinkle.io/service: qwen35-4b
+    twinkle.io/role: head
+  ports:
+    - {name: http, port: 8000, targetPort: http}

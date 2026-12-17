@@ -1,0 +1,46 @@
+# Stored as a template only. The platform creates one Pod per GPU instance.
+apiVersion: v1
+kind: PodTemplate
+metadata:
+  name: twinkle-trainer-1x
+template:
+  metadata:
+    labels:
+      twinkle.io/service: qwen35-4b
+      twinkle.io/role: worker
+      twinkle.io/pool: trainer-1x
+  spec:
+    restartPolicy: Never
+    automountServiceAccountToken: false
+    terminationGracePeriodSeconds: 60
+    containers:
+      - name: ray-worker
+        image: twinkle-runtime
+        command: ["/usr/local/bin/twinkle-runtime", "ray-worker"]
+        args:
+          - "--node-ip-address=$(POD_IP)"
+          - "--num-cpus=8"
+          - "--num-gpus=1"
+          - "--labels=twinkle.io/pool=trainer-1x,twinkle.io/pod-uid=$(POD_UID)"
+          - "--object-store-memory=8589934592"
+          - "--disable-usage-stats"
+        env:
+          - name: POD_IP
+            valueFrom:
+              fieldRef: {fieldPath: status.podIP}
+          - name: POD_UID
+            valueFrom:
+              fieldRef: {fieldPath: metadata.uid}
+          - {name: RAY_ADDRESS, value: "twinkle-head:6379"}
+          - {name: TWINKLE_DEFAULT_SAVE_DIR, value: /mnt/twinkle/checkpoints}
+        resources:
+          requests: {cpu: "8", memory: 48Gi, nvidia.com/gpu: "1"}
+          limits: {cpu: "8", memory: 48Gi, nvidia.com/gpu: "1"}
+        volumeMounts:
+          - {name: shared, mountPath: /mnt/twinkle}
+          - {name: shm, mountPath: /dev/shm}
+    volumes:
+      - name: shared
+        persistentVolumeClaim: {claimName: twinkle-shared}
+      - name: shm
+        emptyDir: {medium: Memory, sizeLimit: 12Gi}

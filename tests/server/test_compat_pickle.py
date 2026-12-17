@@ -127,8 +127,8 @@ def test_gateway_app_cloudpickle_roundtrip(monkeypatch):
 
     captured = {}
 
-    def fake_ingress(app):
-        captured['app'] = app
+    def fake_ingress(app_factory):
+        captured['app'] = app_factory()
 
         def _decorate(cls):
             return cls

@@ -162,10 +162,11 @@ def test_empty_hook_target_is_a_noop(monkeypatch):
     from twinkle.utils import loader
 
     monkeypatch.setenv(loader.WORKER_SETUP_HOOK_ENV, ' , ')
-    recorded = []
-    monkeypatch.setattr(loader.importlib, 'import_module', lambda name: recorded.append(name))
+    # Only observe plugin imports. Transformers also uses importlib for its own lazy imports.
+    imports = Mock()
+    monkeypatch.setattr(loader, 'importlib', imports)
     loader.run_worker_setup_hook()
-    assert recorded == []
+    imports.import_module.assert_not_called()
 
 
 def test_application_workers_get_hook_target_via_per_actor_env(monkeypatch, tmp_path):
